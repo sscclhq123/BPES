@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import math
+import csv
+import gzip
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
 import pandas as pd
+
+from backend.dong_numerical_loop import active_properties
 
 
 CollectorType = Literal["flat_plate", "evacuated_tube"]
@@ -65,6 +69,7 @@ class SystemConfig:
     xi_abs_restart: float = 0.366
     concentration_recovery_time_s: float = 3600.0
     ua_solution_tank_w_k: float = 2.0
+    solution_tank_ambient_c: float | None = None  # None uses weather; website declares indoor assumption.
 
     sa_abs_m3h: float = 1200.0
     rho_air_kg_m3: float = 1.2
@@ -82,6 +87,20 @@ class SystemConfig:
     reg_min_air_ratio: float = 1.0
     reg_max_air_ratio: float | None = None  # None: size the bank from load, not an arbitrary ratio.
     control_cache_enabled: bool = True  # Exact-state lookup; no state rounding.
+    reg_model: str = "dong-numerical"
+    reg_installed_modules: int | None = None  # Explicit fixed design/scenario bank; not active count.
+    reg_dong_ntu: float | None = None  # Explicit system-module reference NTU, never a paper default.
+    reg_dong_km_kg_da_m2_s: float | None = None
+    reg_dong_wetted_fraction: float | None = None
+    reg_dong_transfer_source: str | None = None
+    # Retained SALDOP module geometry, not the Dong experimental rig.
+    reg_packing_length_m: float = .40
+    reg_packing_width_m: float = .35
+    reg_packing_height_m: float = .55
+    reg_packing_specific_area_m2_m3: float = 396.
+    reg_dong_length_basis: str | None = None
+    reg_dong_molar_basis: str | None = None
+    reg_dong_cells: int = 15
     reg_fan_pressure_pa: float = 300.0  # Preliminary assumptions, not a fan curve.
     reg_fan_efficiency: float = 0.60
     reg_duct_velocity_m_s: float = 5.0
@@ -111,7 +130,7 @@ class SystemConfig:
     abs_module_solution_min_kg_s: float = 0.63
     abs_module_solution_max_kg_s: float = 2.08
 
-    # Regenerator power-law correlation data domain, applied per active module.
+    # Retained SALDOP device constraints; NOT a universal Dong validity domain.
     reg_module_air_min_kg_s: float = 0.24
     reg_module_air_max_kg_s: float = 0.40
     reg_module_solution_min_kg_s: float = 0.26
@@ -240,7 +259,21 @@ def cosd(x):
 
 
 def saturation_pressure_kpa(tc):
-    return 0.61078 * np.exp((17.2694 * tc) / (tc + 237.29))
+    """Buck water/ice saturation, identical to the Dong air-state validator.
+
+    R019: the previous Tetens conversion could put an RH=100% weather inlet
+    above the solver's Buck saturation boundary. This is a property-basis fix,
+    not a humidity clamp or a relaxation of the vapor-only model. Keep these
+    coefficients in sync with dong_regenerator.py and dong_grid_kernel.c.
+    """
+    if np.ndim(tc) == 0:
+        t = float(tc)
+        return (0.61121 * math.exp((18.678 - t / 234.5) * t / (257.14 + t))
+                if t >= 0.0 else
+                0.61115 * math.exp((23.036 - t / 333.7) * t / (279.82 + t)))
+    return np.where(tc >= 0.0,
+        0.61121 * np.exp((18.678 - tc / 234.5) * tc / (257.14 + tc)),
+        0.61115 * np.exp((23.036 - tc / 333.7) * tc / (279.82 + tc)))
 
 
 def humidity_ratio_from_trh(tc, rh, p_atm_kpa=101.325):
@@ -271,10 +304,16 @@ def latent_heat_vaporization_water_kjkg(tc):
 
 
 def solution_enthalpy(xi, t_c):
+    props = active_properties.get()
+    if props is not None:
+        return props.enthalpy(xi, t_c)
     return 585.977 * xi + 2.7 * t_c - 181.659
 
 
 def solution_temperature_from_h(h, xi):
+    props = active_properties.get()
+    if props is not None:
+        return props.temperature(h, xi)
     return (h + 181.659 - 585.977 * xi) / 2.7
 
 
@@ -346,13 +385,13 @@ def empty_regenerator_result():
 
 
 def absorber_block(ta, rh, w_oa, h_oa, p_atm, m_dot_oa, m_dot_sol_in, t_sol_in, xi_in, eff_enthalpy):
-    a0, a1, a2 = 4.58208, -0.159174, 0.0072594
-    b0, b1, b2 = -18.3816, 0.5661, -0.019314
-    c0, c1, c2 = 21.312, -0.666, 0.01332
-    p_sol = (a0 + a1 * t_sol_in + a2 * t_sol_in**2)
-    p_sol += (b0 + b1 * t_sol_in + b2 * t_sol_in**2) * xi_in
-    p_sol += (c0 + c1 * t_sol_in + c2 * t_sol_in**2) * xi_in**2
-    p_sol = max(1e-6, min(p_sol, 0.98 * p_atm))
+    # LiCl equilibrium pressure for the absorber. Pure Python Gibbs calculation,
+    # Patek & Klomfar (2008), Eq. (34). Inputs: mass fraction, degC. Result: kPa.
+    # Retain the original humidity-ratio convention and the Park effectiveness fit.
+    from backend.licl_patek_klomfar import pressure_kpa
+    p_sol = pressure_kpa(xi_in, t_sol_in)
+    if not 0.0 < p_sol < p_atm:
+        raise ValueError("Absorber equilibrium pressure outside the physical range")
     w_eq = 0.622 * p_sol / (p_atm - p_sol)
 
     alpha = [
@@ -468,48 +507,65 @@ def apply_absorber_target_control(
     solution_xi,
     solution_t_c,
     eff_enthalpy,
+    p_atm=101.325,
+    module_count=None,
+    module_air_min_kg_s=.15,
+    lg_ratio_max=3.,
 ):
-    """Mix untreated bypass air so the delivered air does not exceed the moisture target."""
+    """Re-evaluate the contactor at actual flow, then mix dry-air enthalpy.
+
+    Hold the selected solution flow and active modules fixed. Bypass cannot
+    cross their minimum air flow or maximum L/G. If the target is unreachable
+    within those limits, retain the closest feasible state and report it.
+    """
+    result = dict(result)
     raw_out_w = float(result["w_air_out"])
     # Preserve the contactor outlet before bypass mixing for mass-transfer diagnostics.
     result["contactor_w_air_out"] = raw_out_w
     if raw_out_w >= target_w_kgkg or inlet_air_w_kgkg <= target_w_kgkg:
         result["process_air_fraction"] = 1.0
+        result['bypass_target_limited'] = False
         return result
+    modules = module_count or result.get('module_count', 1)
+    minimum = min(1., max(modules*module_air_min_kg_s/total_air_kg_s,
+                         total_solution_kg_s/(lg_ratio_max*total_air_kg_s)))
 
-    removable_raw = max(inlet_air_w_kgkg - raw_out_w, 1e-12)
-    process_fraction = float(np.clip(
-        (inlet_air_w_kgkg - target_w_kgkg) / removable_raw,
-        0.0,
-        1.0,
-    ))
-    controlled = dict(result)
-    controlled["process_air_fraction"] = process_fraction
-    controlled["eff"] = float(result["eff"]) * process_fraction
-    controlled["w_air_out"] = target_w_kgkg
-    controlled["T_air_out"] = inlet_air_t_c + process_fraction * (
-        float(result["T_air_out"]) - inlet_air_t_c
-    )
-    controlled["m_water_absorb"] = total_air_kg_s * max(
-        inlet_air_w_kgkg - target_w_kgkg,
-        0.0,
-    )
-    controlled["m_sol_out"] = total_solution_kg_s + controlled["m_water_absorb"]
-    controlled["xi_out"] = float(np.clip(
-        solution_xi * total_solution_kg_s / max(controlled["m_sol_out"], 1e-9),
-        0.20,
-        0.60,
-    ))
-    h_air_out = moist_air_enthalpy(controlled["T_air_out"], controlled["w_air_out"])
-    h_sol_in = solution_enthalpy(solution_xi, solution_t_c)
-    controlled["h_sol_out"] = (
-        h_sol_in * total_solution_kg_s
-        + (inlet_air_h_kjkg - h_air_out) * total_air_kg_s
-    ) / max(controlled["m_sol_out"], 1e-9)
-    controlled["T_sol_out"] = solution_temperature_from_h(
-        controlled["h_sol_out"], controlled["xi_out"]
-    )
-    return controlled
+    def at_fraction(f):
+        contact = parallel_absorber_block(
+            inlet_air_t_c, 0., inlet_air_w_kgkg, inlet_air_h_kjkg, p_atm,
+            total_air_kg_s*f, total_solution_kg_s, modules, solution_t_c,
+            solution_xi, eff_enthalpy)
+        mixed = dict(contact)
+        mixed['contactor_w_air_out'] = contact['w_air_out']
+        mixed['process_air_fraction'] = f
+        mixed['w_air_out'] = f*contact['w_air_out']+(1-f)*inlet_air_w_kgkg
+        h = f*moist_air_enthalpy(contact['T_air_out'], contact['w_air_out'])+(1-f)*inlet_air_h_kjkg
+        mixed['T_air_out'] = (h-2501.*mixed['w_air_out'])/(1.006+1.86*mixed['w_air_out'])
+        return mixed
+
+    # Scan before bisection: the retained regression has a discontinuous legacy
+    # effectiveness rule, so do not presume a globally monotone response.
+    best = at_fraction(1.)
+    previous_f, previous = 1., best
+    for f in np.linspace(1., minimum, 17)[1:]:
+        candidate = at_fraction(float(f))
+        if abs(candidate['w_air_out']-target_w_kgkg) < abs(best['w_air_out']-target_w_kgkg):
+            best = candidate
+        if (candidate['w_air_out']-target_w_kgkg)*(previous['w_air_out']-target_w_kgkg) <= 0:
+            lo, hi = float(f), previous_f
+            low_error = candidate['w_air_out']-target_w_kgkg
+            for _ in range(30):
+                mid = (lo+hi)/2
+                trial = at_fraction(mid)
+                error = trial['w_air_out']-target_w_kgkg
+                if abs(error) < abs(best['w_air_out']-target_w_kgkg): best = trial
+                if abs(error) < 1e-11: break
+                if error*low_error > 0: lo, low_error = mid, error
+                else: hi = mid
+            break
+        previous_f, previous = float(f), candidate
+    best['bypass_target_limited'] = abs(best['w_air_out']-target_w_kgkg) > 1e-7
+    return best
 
 
 def controlled_parallel_absorber_block(
@@ -647,10 +703,15 @@ def controlled_parallel_absorber_block(
         xi_in,
         controlled_t,
         eff_enthalpy,
+        p_atm=p_atm,
+        module_count=module_count,
+        lg_ratio_max=lg_ratio_max,
     )
     controlled["ABS_SOL_IN_T_CONTROLLED_degC"] = controlled_t
     controlled["ABS_TEMP_CONTROL_ACTIVE"] = bool(auto_temperature_control)
-    controlled["ABS_LG_CONTROLLED"] = float(selected["ABS_LG_CONTROLLED"])
+    controlled["ABS_LG_BEFORE_BYPASS"] = float(selected["ABS_LG_CONTROLLED"])
+    controlled["ABS_LG_CONTROLLED"] = controlled_solution_flow / (
+        total_air_kg_s * controlled.get('process_air_fraction', 1.))
     controlled["ABS_LG_CONTROL_ACTIVE"] = bool(auto_lg_control)
     controlled["ABS_SOL_IN_mdot_kg_s"] = controlled_solution_flow
     return controlled
@@ -1089,6 +1150,18 @@ def read_asos_weather(filename: str | Path) -> pd.DataFrame:
 
 
 def read_epw_weather(filename: str | Path) -> pd.DataFrame:
+    opener = gzip.open if str(filename).lower().endswith('.gz') else open
+    with opener(filename, 'rt', encoding='utf-8-sig') as stream:
+        headers = [next(csv.reader([stream.readline()])) for _ in range(8)]
+    location = headers[0]
+    if len(location) < 10 or location[0] != 'LOCATION':
+        raise ValueError('EPW LOCATION header is required; no implicit Seoul coordinates')
+    site = dict(zip(('lat_deg', 'lon_deg', 'tz'), map(float, location[6:9])))
+    if not (-90 <= site['lat_deg'] <= 90 and -180 <= site['lon_deg'] <= 180
+            and -12 <= site['tz'] <= 14):
+        raise ValueError('Invalid EPW latitude, longitude or time zone')
+    if headers[7][0] != 'DATA PERIODS' or int(headers[7][2]) != 1:
+        raise ValueError('Only hourly EPW records are supported')
     epw = pd.read_csv(filename, skiprows=8, header=None)
     # TMYx may use a different representative year for each month. Normalize it
     # to one non-leap year so timestep differences remain hourly at month edges.
@@ -1108,7 +1181,10 @@ def read_epw_weather(filename: str | Path) -> pd.DataFrame:
             "GHI_Wh_m2": pd.to_numeric(epw.iloc[:, 13], errors="coerce").fillna(0).clip(lower=0),
         }
     )
-    return out.dropna(subset=["time", "Ta_degC", "RH_pct", "GHI_Wh_m2"]).reset_index(drop=True)
+    out = out.dropna(subset=["time", "Ta_degC", "RH_pct", "GHI_Wh_m2"]).reset_index(drop=True)
+    out.attrs.update(solar_location=site, solar_location_source='EPW LOCATION header',
+                     solar_midpoint_offset_hours=.5, record_duration_hours=1.)
+    return out
 
 
 def read_weather(filename: str | Path) -> pd.DataFrame:
@@ -1117,10 +1193,11 @@ def read_weather(filename: str | Path) -> pd.DataFrame:
     return read_epw_weather(path) if is_epw else read_asos_weather(path)
 
 
-def decompose_ghi_erbs(time, ghi_wh_m2, lat_deg=37.5665, lon_deg=126.9780, tz=9):
+def decompose_ghi_erbs(time, ghi_wh_m2, lat_deg=37.5665, lon_deg=126.9780, tz=9,
+                      midpoint_offset_hours=-.5):
     dt = pd.DatetimeIndex(time)
     n = dt.dayofyear.to_numpy()
-    hour_mid = dt.hour.to_numpy() + dt.minute.to_numpy() / 60 - 0.5
+    hour_mid = dt.hour.to_numpy() + dt.minute.to_numpy() / 60 + midpoint_offset_hours
     phi = np.deg2rad(lat_deg)
     b = np.deg2rad(360 * (n - 81) / 364)
     eot_min = 9.87 * np.sin(2 * b) - 7.53 * np.cos(b) - 1.5 * np.sin(b)
@@ -1168,10 +1245,11 @@ def tilted_irradiance_isotropic(
     lat_deg=37.5665,
     lon_deg=126.9780,
     tz=9,
+    midpoint_offset_hours=-.5,
 ):
     dt = pd.DatetimeIndex(time)
     n = dt.dayofyear.to_numpy()
-    hour_local = dt.hour.to_numpy() + dt.minute.to_numpy() / 60 - 0.5
+    hour_local = dt.hour.to_numpy() + dt.minute.to_numpy() / 60 + midpoint_offset_hours
     beta = np.deg2rad(tilt_deg)
     gamma = np.deg2rad(azimuth_from_south_deg)
     phi = np.deg2rad(lat_deg)
@@ -1198,7 +1276,17 @@ def tilted_irradiance_isotropic(
 
 def prepare_weather(weather_file: str | Path, collector: CollectorConfig, config: SystemConfig) -> pd.DataFrame:
     weather = read_weather(weather_file)
-    dni, dhi = decompose_ghi_erbs(weather["time"], weather["GHI_Wh_m2"].to_numpy())
+    # Supported inputs contain one hour of radiation per record. A calendar
+    # gap (missing hours or deselected months) is NOT an integration duration.
+    if weather['time'].duplicated().any() or not weather['time'].is_monotonic_increasing:
+        raise ValueError('Weather timestamps must be unique and increasing')
+    weather['dt_h'] = float(weather.attrs.get('record_duration_hours', 1.))
+    weather['dt_s'] = weather['dt_h'] * 3600
+    site = weather.attrs.get('solar_location', dict(lat_deg=37.5665, lon_deg=126.9780, tz=9))
+    solar_args = dict(**site, midpoint_offset_hours=weather.attrs.get('solar_midpoint_offset_hours', -.5))
+    weather.attrs.setdefault('solar_location', site)
+    weather.attrs.setdefault('solar_location_source', 'legacy Seoul assumption for ASOS input')
+    dni, dhi = decompose_ghi_erbs(weather["time"], weather["GHI_Wh_m2"].to_numpy(), **solar_args)
     it = tilted_irradiance_isotropic(
         weather["time"],
         weather["GHI_Wh_m2"].to_numpy(),
@@ -1207,6 +1295,7 @@ def prepare_weather(weather_file: str | Path, collector: CollectorConfig, config
         collector.tilt_deg,
         collector.azimuth_from_south_deg,
         collector.ground_reflectance,
+        **solar_args,
     )
     weather["DNI_Wh_m2"] = dni
     weather["DHI_Wh_m2"] = dhi
@@ -1218,10 +1307,9 @@ def prepare_weather(weather_file: str | Path, collector: CollectorConfig, config
     weather = weather.loc[mask].reset_index(drop=True)
     if weather.empty:
         raise ValueError("선택한 월에 해당하는 기상 데이터가 없습니다.")
-    dt_h = weather["time"].diff().dt.total_seconds().shift(-1) / 3600
-    median_dt = dt_h[dt_h > 0].median()
-    weather["dt_h"] = dt_h.fillna(median_dt).where(lambda s: (s > 0) & np.isfinite(s), 1.0)
-    weather["dt_s"] = weather["dt_h"] * 3600
+    # Selected periods advance simulated time only. No unobserved weather or
+    # off-period tank evolution is fabricated between disjoint selections.
+    weather['PERIOD_GAP_BEFORE'] = weather['time'].diff().dt.total_seconds().gt(3600)
     weather["GT_COLLECTOR_W_m2"] = weather["IT_COLLECTOR_Wh_m2"] / weather["dt_h"]
     return weather
 
@@ -1241,7 +1329,28 @@ def collector_output_w_m2(collector: CollectorConfig, gt_w_m2, t_tes_c, ta_c):
     return max(q_raw, 0.0) if gt_w_m2 > 1 else 0.0, s_abs, np.nan
 
 
-def run_simulation(
+def run_simulation(weather_file, collector_type, config=None, collector=None,
+                   trace_time=None, trace_times=None):
+    """Context-local thermodynamics; never mutate process-global properties.
+
+    Explicit old model names remain for offline historical comparisons only.
+    The web simulation endpoints accept only Dong numerical operation.
+    """
+    from backend.dong_numerical_loop import MODEL, PROPERTIES, configure
+    config = config or SystemConfig()
+    properties = PROPERTIES if config.reg_model == MODEL else None
+    if properties is not None:
+        config = configure(config)
+        properties.enthalpy(config.xi_tank_init, config.t_solution_tank_init_c)
+    token = active_properties.set(properties)
+    try:
+        return _run_simulation(weather_file, collector_type, config, collector,
+                               trace_time, trace_times)
+    finally:
+        active_properties.reset(token)
+
+
+def _run_simulation(
     weather_file: str | Path,
     collector_type: CollectorType,
     config: SystemConfig | None = None,
@@ -1252,6 +1361,18 @@ def run_simulation(
     config = config or SystemConfig()
     collector = collector or CollectorConfig.for_type(collector_type)
     weather = prepare_weather(weather_file, collector, config)
+    hybrid = None
+    if config.reg_model == "dong-numerical":
+        from backend.dong_numerical_loop import DongNumericalLoop
+        hybrid = DongNumericalLoop(config)
+    elif config.reg_model != "liu":
+        if config.reg_model not in ("hybrid-upper-chung-dong-research", "dong-only-chung-research"):
+            raise ValueError("Unknown regeneration model")
+        if not config.reg_capacity_auto_size or not config.reg_vav_control:
+            raise ValueError("Hybrid research loop requires load sizing and variable airflow")
+        from backend.hybrid_loop import HybridLoop, DongLoop
+        loop_type = DongLoop if config.reg_model == "dong-only-chung-research" else HybridLoop
+        hybrid = loop_type(config)
     trace_stamp = pd.Timestamp(trace_time) if trace_time is not None else None
     trace_stamps = set(pd.Timestamp(t) for t in (trace_times or []))
     if trace_stamp is not None:
@@ -1274,7 +1395,7 @@ def run_simulation(
         config.abs_module_solution_max_kg_s,
         "흡수기",
     )
-    reg_module_count = required_parallel_modules(
+    reg_module_count = 1 if config.reg_model == "dong-numerical" else required_parallel_modules(
         m_dot_oa_reg,
         m_dot_sol_reg_design,
         config.reg_module_air_min_kg_s,
@@ -1285,7 +1406,8 @@ def run_simulation(
     )
     regeneration_design = None
     if config.reg_capacity_auto_size:
-        regeneration_design = size_regeneration_bank(weather, config, m_dot_oa_abs)
+        regeneration_design = (hybrid.size(weather, config, m_dot_oa_abs) if hybrid else
+                               size_regeneration_bank(weather, config, m_dot_oa_abs))
         reg_module_count = regeneration_design["modules"]
         m_dot_oa_reg = regeneration_design["designAirKgS"]
         m_dot_sol_reg_design = regeneration_design["designSolutionKgS"]
@@ -1332,6 +1454,7 @@ def run_simulation(
     absorber_protection_active = False
     previous_schedule_on = False
     control_cache_hits = 0
+    reg_module_on_seconds = {}
     for k, row in weather.iterrows():
         ta = float(row.Ta_degC)
         rh = float(row.RH_pct)
@@ -1384,6 +1507,14 @@ def run_simulation(
             "reg_module_time": 0.0,
             "reg_temp_time": 0.0,
             "reg_active_time": 0.0,
+            "reg_peak_modules": 0,
+            "reg_peak_air": 0.,
+            "reg_peak_solution": 0.,
+            "reg_peak_rate": 0.,
+            "xi_min": xi_start,
+            "xi_max": xi_start,
+            "tank_t_min": t_sol_start,
+            "tank_t_max": t_sol_start,
             "abs_lg_time": 0.0,
             "abs_mdot_time": 0.0,
             "abs_temp_time": 0.0,
@@ -1391,6 +1522,9 @@ def run_simulation(
             "reg_cooling_kWh": 0.0,
             "hx_residual_kWh": 0.0,
             "abs_active_time": 0.0,
+            "supply_enthalpy_time": h_oa * dt_s,
+            "abs_process_fraction_time": 0.,
+            "abs_bypass_limited_time": 0.,
             "incident_kWh": 0.0,
             "absorbed_kWh": 0.0,
             "collector_kWh": 0.0,
@@ -1404,6 +1538,11 @@ def run_simulation(
             "reg_target_capacity_margin": 0.0,
             "reg_target_capacity_deficit_time": 0.0,
             "abs_protection_time": 0.0,
+            "dong_active_time": 0.0,
+            "dong_heat_kWh": 0.0,
+            "salt_residual_max_kg": 0.0,
+            "water_residual_max_kg": 0.0,
+            "contactor_energy_residual_max_kw": 0.0,
         }
         last_abs = empty_absorber_result()
         last_reg = empty_regenerator_result()
@@ -1505,6 +1644,10 @@ def run_simulation(
                 acc["abs_mdot_time"] += m_abs_in * dt_sub_s
                 acc["abs_temp_time"] += abs_solution_t_controlled * dt_sub_s * abs_duty
                 acc["abs_active_time"] += dt_sub_s * abs_duty
+                acc['supply_enthalpy_time'] += (moist_air_enthalpy(
+                    abs_res['T_air_out'], abs_res['w_air_out'])-h_oa)*dt_sub_s*abs_duty
+                acc['abs_process_fraction_time'] += abs_res.get('process_air_fraction', 1.)*dt_sub_s*abs_duty
+                acc['abs_bypass_limited_time'] += bool(abs_res.get('bypass_target_limited'))*dt_sub_s*abs_duty
                 acc["abs_protection_time"] += (1 - abs_duty) * dt_sub_s
                 last_abs = abs_res
                 hour_abs_on = True
@@ -1521,7 +1664,7 @@ def run_simulation(
                 if reg_control is not None:
                     control_cache_hits += 1
                 else:
-                    reg_control = controlled_regeneration(
+                    reg_control = (hybrid.control if hybrid else controlled_regeneration)(
                         config, ta, rh, w_oa, h_oa, m_dot_oa_reg, m_dot_sol_reg_design,
                         reg_module_count, xi_0, requested_reg_rate)
                     if config.control_cache_enabled:
@@ -1536,8 +1679,8 @@ def run_simulation(
                 acc["reg_target_capacity_margin"] += (target_capacity - absorbed_rate) * dt_sub_s
                 if absorbed_rate > target_capacity + 1e-9:
                     acc["reg_target_capacity_deficit_time"] += dt_sub_s
-                # dh/dT of the tank's h(xi,T) model; do not mix property models.
-                cp_reg = 2.7
+                # Heating estimates and committed duty use the SAME enthalpy model.
+                delta_h_reg = max(solution_enthalpy(xi_0, reg_solution_t_controlled) - h_sol_0, 0.)
                 m_water_at_target = m_salt_0 * (1 / config.xi_target - 1)
                 water_removable_to_target = max(m_water_0 - m_water_at_target, 0)
                 if abs_on:
@@ -1553,7 +1696,7 @@ def run_simulation(
                 m_reg_heat_limit = (
                     m_dot_sol_reg_design
                     if dt_reg_est <= 1e-9
-                    else qtes_energy_limit_w / (cp_reg * 1000 * dt_reg_est)
+                    else qtes_energy_limit_w / max(delta_h_reg * 1000, 1e-12)
                 )
                 if config.reg_flow_control_by_tes and not regen_by_aux:
                     if t_after_tes_limit < reg_solution_t_controlled - 1e-9:
@@ -1568,8 +1711,8 @@ def run_simulation(
                 else:
                     m_reg_in, m_reg_air_active, reg_active_modules = staged_regenerator_flow(
                         m_reg_in, lg_ratio_reg_actual, reg_module_count, config)
-                qreg_need_est_w = m_reg_in * cp_reg * 1000 * dt_reg_est
-                qtes_temp_limit_est_w = m_reg_in * cp_reg * 1000 * max(t_after_tes_limit - t_sol_0, 0)
+                qreg_need_est_w = m_reg_in * delta_h_reg * 1000
+                qtes_temp_limit_est_w = solution_heating_kw(m_reg_in, xi_0, t_sol_0, t_after_tes_limit) * 1000
                 qtes_possible_est_w = min(qreg_need_est_w, qtes_energy_limit_w, qtes_temp_limit_est_w)
                 if (m_desorb_cap_kg_s <= 1e-10) or (m_reg_in <= 1e-10) or reg_duty <= 0:
                     reg_on_request = False
@@ -1583,7 +1726,11 @@ def run_simulation(
                     m_reg_in = 0.0
 
             if reg_on_request:
-                reg_res = parallel_regenerator_block(
+                if hybrid:
+                    reg_res = hybrid.evaluate(ta, w_oa, m_reg_air_active, m_reg_in,
+                                              reg_active_modules, reg_solution_t_controlled, xi_0)
+                else:
+                    reg_res = parallel_regenerator_block(
                     ta,
                     rh,
                     w_oa,
@@ -1597,13 +1744,14 @@ def run_simulation(
                     np.nan,
                     config.eff_enthalpy,
                 )
+                if hybrid and reg_res["m_water_desorb"] <= 0:
+                    raise ValueError("Hybrid controller attempted to commit a non-regenerating state")
                 reg_duty = min(1.0, requested_reg_rate / max(reg_res["m_water_desorb"], 1e-12),
                                m_desorb_cap_kg_s / max(reg_res["m_water_desorb"], 1e-12))
-                cp_reg_actual = 2.7
                 qreg_need_w = solution_heating_kw(m_reg_in, xi_0, t_sol_0, reg_solution_t_controlled) * 1000
                 t_after_tes_actual = t_sol_0 + config.eps_tes_reg_hx * max(t_tes_0 - t_sol_0, 0)
                 t_after_tes_actual = min(t_after_tes_actual, reg_solution_t_controlled)
-                qtes_temp_limit_w = m_reg_in * cp_reg_actual * 1000 * max(t_after_tes_actual - t_sol_0, 0)
+                qtes_temp_limit_w = solution_heating_kw(m_reg_in, xi_0, t_sol_0, t_after_tes_actual) * 1000
                 qtes_possible_w = min(qreg_need_w, qtes_energy_limit_w, qtes_temp_limit_w)
                 if regen_by_aux:
                     qtes_to_reg_w = qtes_possible_w
@@ -1618,6 +1766,11 @@ def run_simulation(
 
             if reg_on_request:
                 reg_ret_m, reg_ret_xi, reg_ret_h = reg_res["m_sol_out"] * reg_duty, reg_res["xi_out"], reg_res["h_sol_out"]
+                acc['reg_peak_modules']=max(acc['reg_peak_modules'],reg_active_modules)
+                acc['reg_peak_air']=max(acc['reg_peak_air'],m_reg_air_active)
+                acc['reg_peak_solution']=max(acc['reg_peak_solution'],m_reg_in)
+                acc['reg_peak_rate']=max(acc['reg_peak_rate'],reg_res['m_water_desorb'])
+                reg_module_on_seconds[reg_active_modules]=reg_module_on_seconds.get(reg_active_modules,0.)+dt_sub_s*reg_duty
                 accumulate_transfer(transfer["REG"], w_oa, reg_res["w_air_out"], reg_res["w_eq"],
                     m_reg_air_active, dt_sub_s * reg_duty, True)
                 # Average actual ON duration consistently for water, circulation and heat.
@@ -1639,6 +1792,12 @@ def run_simulation(
                 acc["reg_module_time"] += reg_active_modules * dt_sub_s * reg_duty
                 acc["reg_temp_time"] += reg_solution_t_controlled * dt_sub_s * reg_duty
                 acc["reg_active_time"] += dt_sub_s * reg_duty
+                if hybrid and hybrid.selected(ta,w_oa):
+                    acc["dong_active_time"] += dt_sub_s * reg_duty
+                    acc["dong_heat_kWh"] += qreg_need_w * dt_sub_h / 1000
+                    acc["contactor_energy_residual_max_kw"] = max(
+                        acc["contactor_energy_residual_max_kw"],
+                        abs(reg_res.get("energy_balance_residual_kw",0.)))
                 last_reg = reg_res
                 hour_reg_on = True
                 hour_aux_on = hour_aux_on or (qaux_w > 1e-6)
@@ -1652,15 +1811,28 @@ def run_simulation(
             m_water_in = abs_ret_m * (1 - abs_ret_xi) + reg_ret_m * (1 - reg_ret_xi)
             m_salt_out = (m_abs_in + m_reg_in) * xi_0
             m_water_out = (m_abs_in + m_reg_in) * (1 - xi_0)
+            if hybrid and (m_salt_0+(m_salt_in-m_salt_out)*dt_sub_s<=0 or
+                           m_water_0+(m_water_in-m_water_out)*dt_sub_s<=0):
+                raise ValueError("Nonpositive mixed-tank inventory; no clipping permitted in hybrid run")
             m_salt_next = max(m_salt_0 + (m_salt_in - m_salt_out) * dt_sub_s, 1e-9)
             m_water_next = max(m_water_0 + (m_water_in - m_water_out) * dt_sub_s, 1e-9)
+            absorbed_now=last_abs['m_water_absorb'] if abs_on else 0.
+            desorbed_now=reg_res['m_water_desorb']*reg_duty if reg_on_request else 0.
+            acc['salt_residual_max_kg']=max(acc['salt_residual_max_kg'],abs(m_salt_next-m_salt_0))
+            acc['water_residual_max_kg']=max(acc['water_residual_max_kg'],
+                abs(m_water_next-m_water_0-(absorbed_now-desorbed_now)*dt_sub_s))
             u_expected = u_sol_0 + (abs_ret_m * abs_ret_h + reg_ret_m * reg_ret_h - (m_abs_in + m_reg_in) * h_sol_0) * dt_sub_s
-            qloss_sol_kj = solution_tank_ua_w_k * max(t_sol_0 - ta, 0) * dt_sub_s / 1000
+            ambient = ta if config.solution_tank_ambient_c is None else config.solution_tank_ambient_c
+            qloss_sol_kj = solution_tank_ua_w_k * (t_sol_0 - ambient) * dt_sub_s / 1000
             m_sol_next = m_salt_next + m_water_next
             xi_next = m_salt_next / m_sol_next
             h_next = (u_expected - qloss_sol_kj) / m_sol_next
             t_sol_next = solution_temperature_from_h(h_next, xi_next)
             state_sol_m_salt, state_sol_m_water, state_sol_t = m_salt_next, m_water_next, t_sol_next
+            acc['xi_min']=min(acc['xi_min'],xi_next)
+            acc['xi_max']=max(acc['xi_max'],xi_next)
+            acc['tank_t_min']=min(acc['tank_t_min'],t_sol_next)
+            acc['tank_t_max']=max(acc['tank_t_max'],t_sol_next)
             if trace_before is not None:
                 absorbed = acc["abs_water"] - trace_before["abs_water"]
                 desorbed = acc["des_water"] - trace_before["des_water"]
@@ -1681,7 +1853,9 @@ def run_simulation(
                     "absTemp": last_abs.get("ABS_SOL_IN_T_CONTROLLED_degC") if abs_fraction > 0 else None,
                     "regTemp": reg_solution_t_controlled if reg_fraction > 0 else None,
                     "tankTempStart": t_sol_0, "tankTempEnd": t_sol_next,
-                    "absAirFlow": m_dot_oa_abs,
+                    "absAirFlow": (m_dot_oa_abs * last_abs.get('process_air_fraction', 1.)
+                                   if abs_fraction > 0 else None),
+                    "absOutdoorAirFlow": m_dot_oa_abs,
                     "absSolutionFlow": m_abs_in / abs_fraction if abs_fraction > 0 else None,
                     "regAirFlow": m_reg_air_active / reg_fraction if reg_fraction > 0 else None,
                     "regSolutionFlow": m_reg_in / reg_fraction if reg_fraction > 0 else None,
@@ -1725,13 +1899,13 @@ def run_simulation(
         supply_w = w_oa
         supply_h = h_oa
         if hour_abs_on:
-            supply_t = last_abs["T_air_out"]
             # Use the water removed over every internal substep, not only the
             # final substep outlet, for the hourly delivered humidity.
             hourly_water_removed_kg_s = acc["abs_water"] / max(dt_s, 1e-9)
             supply_w = max(w_oa - hourly_water_removed_kg_s / max(m_dot_oa_abs, 1e-9), 0.0)
+            supply_h = acc['supply_enthalpy_time']/dt_s
+            supply_t = (supply_h-2501.*supply_w)/(1.006+1.86*supply_w)
             supply_rh = rh_from_tw(supply_t, supply_w, config.p_atm_kpa)
-            supply_h = moist_air_enthalpy(supply_t, supply_w)
 
         m_sol_end = state_sol_m_salt + state_sol_m_water
         rows.append(
@@ -1751,6 +1925,13 @@ def run_simulation(
                 "REG_ON": hour_reg_on,
                 "ABS_DUTY_FRACTION": acc["abs_active_time"] / dt_s,
                 "REG_DUTY_FRACTION": acc["reg_active_time"] / dt_s,
+                "REG_DONG_HOURS": acc["dong_active_time"] / 3600,
+                "REG_DONG_HEAT_kWh": acc["dong_heat_kWh"],
+                "REG_MODEL": ("dong-numerical" if config.reg_model == "dong-numerical" else
+                              "dong-grid-adaptation" if hybrid and hybrid.selected(ta,w_oa) else "liu-2011"),
+                "TANK_SALT_RESIDUAL_MAX_kg": acc['salt_residual_max_kg'],
+                "TANK_WATER_RESIDUAL_MAX_kg": acc['water_residual_max_kg'],
+                "REG_ENERGY_RESIDUAL_MAX_kW": acc['contactor_energy_residual_max_kw'],
                 **{f"{side}_TRANSFER_{key}": value for side, values in transfer.items() for key, value in values.items()},
                 "ABS_PROTECTION_HOURS": acc["abs_protection_time"] / 3600,
                 "REG_CAPACITY_DEFICIT_HOURS": acc["reg_capacity_deficit_time"] / 3600,
@@ -1771,26 +1952,34 @@ def run_simulation(
                 "TANK_xi_START": xi_start,
                 "TANK_T_NEXT_degC": state_sol_t,
                 "TANK_xi_NEXT": state_sol_m_salt / m_sol_end,
+                "TANK_xi_SUBSTEP_MIN": acc['xi_min'],
+                "TANK_xi_SUBSTEP_MAX": acc['xi_max'],
+                "TANK_T_SUBSTEP_MIN_degC": acc['tank_t_min'],
+                "TANK_T_SUBSTEP_MAX_degC": acc['tank_t_max'],
                 "TANK_Msol_NEXT_kg": m_sol_end,
                 "ABS_WATER_ABSORB_kg_h": acc["abs_water"] / dt_s * 3600,
                 "TARGET_MOISTURE_REMOVAL_kg_h": target_moisture_removal_kg_h,
                 "ACCEPTABLE_MIN_MOISTURE_REMOVAL_kg_h": acceptable_min_moisture_removal_kg_h,
                 "REG_WATER_DESORB_kg_h": acc["des_water"] / dt_s * 3600,
                 "WATER_GAP_kg_h": (acc["abs_water"] - acc["des_water"]) / dt_s * 3600,
-                "ABS_AIR_OUT_T_degC": last_abs["T_air_out"],
+                "ABS_AIR_OUT_T_degC": supply_t,
                 "ABS_AIR_OUT_w_kgkg": supply_w,
-                "ABS_AIR_OUT_h_kJkg": moist_air_enthalpy(last_abs["T_air_out"], supply_w),
-                "ABS_AIR_OUT_RH_pct": rh_from_tw(last_abs["T_air_out"], supply_w, config.p_atm_kpa),
+                "ABS_AIR_OUT_h_kJkg": supply_h,
+                "ABS_AIR_OUT_RH_pct": supply_rh,
                 "ABS_DELTA_w_g_kg": (w_oa - supply_w) * 1000,
-                "ABS_PROCESS_AIR_FRACTION": last_abs.get("process_air_fraction", 0.0),
+                "ABS_PROCESS_AIR_FRACTION": acc['abs_process_fraction_time']/dt_s,
+                "ABS_BYPASS_LIMITED_HOURS": acc['abs_bypass_limited_time']/3600,
                 "ABS_SOL_IN_T_CONTROLLED_degC": last_abs.get("ABS_SOL_IN_T_CONTROLLED_degC", np.nan),
                 "ABS_TEMP_CONTROL_ACTIVE": last_abs.get("ABS_TEMP_CONTROL_ACTIVE", False),
                 "ABS_LG_CONTROL_ACTIVE": last_abs.get("ABS_LG_CONTROL_ACTIVE", False),
-                "ABS_LG_CONTROLLED": safe_div(acc["abs_lg_time"], acc["abs_active_time"]),
-                "ABS_AIR_IN_mdot_ON_kg_s": m_dot_oa_abs,
+                # Flow-log L/G is a ratio of integrated actual contact flows.
+                # Keep the separate time-mean of instantaneous L/G explicit.
+                "ABS_LG_CONTROLLED": safe_div(acc["abs_mdot_time"], m_dot_oa_abs*acc['abs_process_fraction_time']),
+                "ABS_LG_ON_TIME_MEAN": safe_div(acc["abs_lg_time"], acc["abs_active_time"]),
+                "ABS_AIR_IN_mdot_ON_kg_s": safe_div(m_dot_oa_abs*acc['abs_process_fraction_time'], acc['abs_active_time']),
                 "ABS_SOL_IN_mdot_kg_s": acc["abs_mdot_time"] / dt_s,
                 "ABS_SOL_IN_T_MEAN_degC": safe_div(acc["abs_temp_time"], acc["abs_active_time"]) if acc["abs_active_time"] > 0 else np.nan,
-                "ABS_AIR_OUT_m3_h": dry_air_volume_flow_m3h(m_dot_oa_abs, last_abs["T_air_out"], last_abs["w_air_out"], config.p_atm_kpa),
+                "ABS_AIR_OUT_m3_h": dry_air_volume_flow_m3h(m_dot_oa_abs, supply_t, supply_w, config.p_atm_kpa),
                 "ABS_SOL_OUT_T_degC": last_abs["T_sol_out"],
                 "ABS_SOL_OUT_xi": last_abs["xi_out"],
                 "REG_SOL_OUT_T_degC": last_reg["T_sol_out"],
@@ -1798,6 +1987,16 @@ def run_simulation(
                 "REG_SOL_IN_mdot_kg_s": acc["reg_mdot_time"] / dt_s,
                 "REG_AIR_IN_mdot_kg_s": acc["reg_air_mdot_time"] / dt_s,
                 "REG_ACTIVE_MODULE_COUNT": acc["reg_module_time"] / dt_s,
+                "REG_INSTALLED_MODULE_COUNT": reg_module_count,
+                "REG_ACTIVE_MODULE_COUNT_PEAK": acc['reg_peak_modules'],
+                "REG_AIR_ON_PEAK_kg_s": acc['reg_peak_air'],
+                "REG_SOL_ON_PEAK_kg_s": acc['reg_peak_solution'],
+                "REG_RATE_ON_PEAK_kg_s": acc['reg_peak_rate'],
+                "REG_ACTIVE_MODULE_COUNT_ON_MEAN": safe_div(acc["reg_module_time"], acc["reg_active_time"]),
+                "REG_AIR_IN_mdot_ON_kg_s": safe_div(acc["reg_air_mdot_time"], acc["reg_active_time"]),
+                "REG_SOL_IN_mdot_ON_kg_s": safe_div(acc["reg_mdot_time"], acc["reg_active_time"]),
+                "REG_MODULE_AIR_ON_MEAN_kg_s": safe_div(acc["reg_air_mdot_time"], acc["reg_module_time"]),
+                "REG_MODULE_SOL_ON_MEAN_kg_s": safe_div(acc["reg_mdot_time"], acc["reg_module_time"]),
                 "REG_SOL_IN_T_CONTROLLED_degC": safe_div(
                     acc["reg_temp_time"], acc["reg_active_time"]
                 ) if acc["reg_active_time"] > 0 else np.nan,
@@ -1844,6 +2043,14 @@ def run_simulation(
     result.attrs["substep_trace"] = minute_trace_records(trace_steps) if config.reg_capacity_auto_size else trace_steps
     result.attrs["regeneration_design"] = regeneration_design
     result.attrs["control_cache_hits"] = control_cache_hits
+    result.attrs['reg_active_module_on_hours'] = {str(n):seconds/3600 for n,seconds in reg_module_on_seconds.items()}
+    if hybrid:
+        result.attrs['regenerator_model_provenance']=hybrid.provenance
+        result.attrs['regenerator_grid_calls']=hybrid.grid_calls
+        if config.reg_model == "dong-numerical":
+            result.attrs['regenerator_calibration'] = hybrid.calibration
+            result.attrs['solution_tank_ambient_c'] = config.solution_tank_ambient_c
+            result.attrs['regenerator_rejected_candidates'] = hybrid.rejected_candidates
     summary = build_summary(
         result,
         config,
@@ -1865,6 +2072,12 @@ def run_simulation(
         summary["REG_DESIGN_ductAreaM2"] = design_flow / config.reg_duct_velocity_m_s
         summary["REG_DESIGN_fanKW"] = design_flow * config.reg_fan_pressure_pa / config.reg_fan_efficiency / 1000
         summary["LD_integration_step_s"] = integration_step_s
+    summary['regeneration_model']=config.reg_model
+    summary['REG_DONG_HOURS']=result.REG_DONG_HOURS.sum()
+    summary['REG_DONG_HEAT_kWh']=result.REG_DONG_HEAT_kWh.sum()
+    summary['max_salt_residual_kg']=result.TANK_SALT_RESIDUAL_MAX_kg.max()
+    summary['max_water_residual_kg']=result.TANK_WATER_RESIDUAL_MAX_kg.max()
+    summary['max_reg_energy_residual_kw']=result.REG_ENERGY_RESIDUAL_MAX_kW.max()
     return result, summary
 
 

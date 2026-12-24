@@ -324,10 +324,16 @@
                 </select>
               </label>
             </div>
-            <div class="dataset-note" id="regenModeNote">재생부 자동제어는 용액 농도 저하량에 따라 실험식 범위 48.5~59.4 °C에서 설정온도를 높이고, 제습 목표 미달 시 59.4 °C까지 올립니다.</div>
+            <div class="two-col">
+              <label>Dong 기준 NTU · 추정 시나리오<select id="dongNTU"><option value="">선택 필요 · 기본값 없음</option><option value="0.1">0.1</option><option value="0.2">0.2</option><option value="0.4">0.4</option></select></label>
+              <label>설치 대수 · 자동 설계 결과 / 비교 운전 입력<input id="regenInstalledModules" type="number" min="1" step="1" placeholder="자동 설계 후 반영"></label>
+            </div>
+            <div class="dataset-note">NTU는 모듈당 기준 건공기 유량 0.40 kgDA/s에서의 값입니다. Km×유효 접촉면적 일정 가정이며 실측·확정 설계값이 아닙니다. 가동률은 시간 비율로, 팬 속도와 다릅니다.</div>
+            <div class="dataset-note">운영 사이트 연간 조회: 서울·마닐라 중형 오피스의 기본 운전조건과 위 9개 조합. 다른 입력은 로컬 전체 계산·검토 후 게시가 필요합니다. 태양열 목표 커버율은 별도 입력입니다.</div>
+            <div class="dataset-note" id="regenModeNote">Dong 교차류 열·물질전달 수치해석으로 재생 성능을 계산합니다.</div>
             <div class="validity-panel" id="validityPanel">
               <strong>실험식 권장 범위</strong>
-              <p>현재 Park 제습식 범위: LiCl 농도 36.4~39.0 %, 제습부 용액온도 8.05~31.40 °C, 모듈당 공기 0.15~0.73 kg/s·용액 0.63~2.08 kg/s. Lim 제어범위: 제습부 L/G 1.0~3.0, 자동 냉각 하한 20 °C. 재생부는 Lim 논문의 60 °C 운전을 참고하되, 현재 재생식 범위 때문에 59.4 °C로 계산합니다. 두 논문의 재생 모델이 달라 Lim의 재생 L/G 3.0은 아직 직접 적용하지 않습니다.</p>
+              <p>제습부는 기존 Park 실험식과 L/G 1.0~3.0, 용액온도 20.0~31.4 °C의 제어조건을 유지합니다. 재생부는 Dong 교차류 수치해석을 사용합니다. 모듈당 공기 0.24~0.40 kgDA/s·용액 0.26~0.48 kg/s, 공급온도 48.5~59.4 °C는 유지한 장치 설계 제한이며 Dong 방법의 보편적 적용범위가 아닙니다.</p>
               <ul id="validityWarnings"></ul>
             </div>
           </section>

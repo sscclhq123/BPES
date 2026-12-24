@@ -16,6 +16,8 @@ import pandas as pd
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))  # Also support `python /absolute/path/backend/server.py`.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from solar_ld_engine import (  # noqa: E402
@@ -145,6 +147,20 @@ def build_configs(payload):
         raise ValueError("집열기 면적은 0보다 커야 합니다.")
 
     config = SystemConfig()
+    config.reg_model = str(payload.get("regenerationModel", "dong-numerical"))
+    if config.reg_model not in ("dong-numerical", "liu", "hybrid-upper-chung-dong-research", "dong-only-chung-research"):
+        raise ValueError("지원하지 않는 재생 모델입니다.")
+    if config.reg_model not in ("liu", "dong-numerical"):
+        config.reg_dong_length_basis = payload.get("dongReynoldsLengthBasis")
+        config.reg_dong_molar_basis = payload.get("dongMolarFluxBasis")
+        if config.reg_dong_length_basis not in ("source-column", "equal-area-column"):
+            raise ValueError("연구용 수치모델의 Reynolds 대표 길이 가정을 명시해야 합니다.")
+        if config.reg_dong_molar_basis not in ("linear", "logmean-stefan"):
+            raise ValueError("연구용 수치모델의 몰분율 계수 변환 가정을 명시해야 합니다.")
+        cells = payload.get("dongGridCells", 60)
+        if isinstance(cells, bool) or not isinstance(cells, int) or not 15 <= cells <= 240:
+            raise ValueError("수치모델 격자는 15–240 사이 정수여야 합니다.")
+        config.reg_dong_cells = cells
     config.sim_months = selected_simulation_months(payload)
     config.v_tes_l = to_number(payload, "tesVolume", config.v_tes_l / 1000) * 1000
     if config.v_tes_l <= 0:
@@ -193,7 +209,44 @@ def build_configs(payload):
     ))
     config.sa_abs_m3h = to_number(payload, "airflow", config.sa_abs_m3h)
     config.operation_hours_per_day = int(to_number(payload, "operationHours", config.operation_hours_per_day))
+    if config.reg_model == "dong-numerical":
+        from backend.dong_numerical_loop import configure
+        # System design inputs, not Dong's experimental apparatus/temperature range.
+        for key,field in (
+            ('regenTempMin','reg_temp_min_c'),('regenTempMax','reg_temp_max_c'),
+            ('dongPackingLengthM','reg_packing_length_m'),('dongPackingWidthM','reg_packing_width_m'),
+            ('dongPackingHeightM','reg_packing_height_m'),('dongPackingSpecificArea','reg_packing_specific_area_m2_m3')):
+            if key in payload:setattr(config,field,float(payload[key]))
+        for key,field in (('dongKm','reg_dong_km_kg_da_m2_s'),('dongWettedFraction','reg_dong_wetted_fraction')):
+            if payload.get(key) is not None:setattr(config,field,float(payload[key]))
+        config.reg_dong_transfer_source=payload.get('dongTransferSource')
+        if payload.get('regenInstalledModules') is not None:
+            count=payload['regenInstalledModules']
+            if isinstance(count,bool) or not isinstance(count,int) or count<1:
+                raise ValueError('설치 대수는 1 이상의 정수여야 합니다.')
+            config.reg_installed_modules=count
+        cells = payload.get("dongGridCells", 15)
+        if isinstance(cells, bool) or not isinstance(cells, int) or not 15 <= cells <= 120:
+            raise ValueError("Dong 수치 격자는 15~120 사이 정수여야 합니다.")
+        config.reg_dong_cells = cells
+        if payload.get("dongNTU") is not None:
+            ntu = float(payload["dongNTU"])
+            if not np.isfinite(ntu) or not 0 < ntu <= cells:
+                raise ValueError("Dong NTU는 0보다 크고 격자 수 이하여야 합니다.")
+            config.reg_dong_ntu = ntu
+        # Explicit design assumption, echoed in warnings. No below-domain PK extrapolation.
+        config.solution_tank_ambient_c = to_number(payload, "solutionTankAmbientTemp", 20.)
+        if not np.isfinite(config.solution_tank_ambient_c) or not 0 <= config.solution_tank_ambient_c <= 100:
+            raise ValueError("용액 탱크 주변 온도는 0~100°C 사이로 입력하세요.")
+        config = configure(config)
     return collector_type, collector, config
+
+
+def require_dong_request(payload):
+    """Old models are offline comparison tools, not web simulation options."""
+    request = payload.get("request",payload)
+    if request.get("regenerationModel", "dong-numerical") != "dong-numerical":
+        raise ValueError("재생부는 Dong 수치해석으로 교체되었습니다. Liu/Chung 혼합 모델은 운영 계산에서 사용할 수 없습니다.")
 
 
 def empirical_warnings(payload):
@@ -207,8 +260,8 @@ def empirical_warnings(payload):
             f"제습부 입구 용액 목표온도 {to_number(payload, 'absSolutionTemp', 25):.1f} °C는 Lim 자동제어 범위 20.0~31.4 °C를 벗어납니다.",
         ),
         (
-            48.5 <= to_number(payload, "regenTemp", 59.4) <= 59.4,
-            f"재생부 입구 용액 목표온도 {to_number(payload, 'regenTemp', 59.4):.1f} °C는 실험식 권장 범위 48.5~59.4 °C를 벗어납니다.",
+            payload.get("regenMode", "auto") == "auto" or to_number(payload,'regenTempMin',48.5) <= to_number(payload,"regenTemp",59.4) <= to_number(payload,'regenTempMax',59.4),
+            "재생부 고정 용액온도가 입력된 시스템 운전온도 범위를 벗어납니다.",
         ),
         (
             1.0 <= to_number(payload, "lgRatio", 1.0) <= 3.0,
@@ -767,7 +820,27 @@ def apply_tes_dispatch(result, dispatch, design_flow_m3_h):
     return adjusted
 
 
-def simulate_ideal_monthly_tes(result, config, collector, collector_area_m2):
+def prepare_ideal_monthly_solar(result, config, collector):
+    """Area-independent heat flux, prepared once per request (never shared frames)."""
+    temp = (config.t_tes_min_c + config.t_tes_max_c) / 2
+    useful, durations = [], []
+    # Do not construct 300-column hourly namedtuples for each area candidate.
+    for dt, ambient, irradiance in zip(
+        result.get('dt_h', pd.Series(1., index=result.index)),
+        result.get('Ta_degC', pd.Series(config.t_tes_min_c, index=result.index)),
+        result.get('GT_COLLECTOR_W_m2', pd.Series(0., index=result.index)),
+    ):
+        durations.append(max(float(dt or 1), 1e-9))
+        power, _, _ = collector_output_w_m2(collector, max(float(irradiance or 0), 0.),
+                                           temp, float(ambient or config.t_tes_min_c))
+        useful.append(power)
+    months = pd.to_datetime(result['time']).dt.to_period('M')
+    return (np.asarray(useful), np.asarray(durations),
+            result['REG_HX_HEAT_NEED_kWh'].fillna(0).clip(lower=0).to_numpy(dtype=float),
+            [(months == month).to_numpy() for month in months.unique()])
+
+
+def simulate_ideal_monthly_tes(result, config, collector, collector_area_m2, *, _prepared=None):
     """Dispatch solar heat with an ideal, lossless TES independently in each month.
 
     The phase-1 sizing model intentionally ignores tank capacity, charge/discharge
@@ -775,25 +848,12 @@ def simulate_ideal_monthly_tes(result, config, collector, collector_area_m2):
     any regeneration load in that same month, but is not carried between months.
     """
     area = max(float(collector_area_m2), 0.0)
-    collector_temp_c = (config.t_tes_min_c + config.t_tes_max_c) / 2
-    production = []
-    for row in result.itertuples(index=False):
-        dt_h = max(float(getattr(row, "dt_h", 1) or 1), 1e-9)
-        ambient_c = float(getattr(row, "Ta_degC", config.t_tes_min_c) or config.t_tes_min_c)
-        irradiance_w_m2 = max(float(getattr(row, "GT_COLLECTOR_W_m2", 0) or 0), 0.0)
-        useful_w_m2, _, _ = collector_output_w_m2(
-            collector, irradiance_w_m2, collector_temp_c, ambient_c
-        )
-        production.append(max(area * useful_w_m2 * dt_h / 1000, 0.0))
-
-    loads = result["REG_HX_HEAT_NEED_kWh"].fillna(0).clip(lower=0).to_numpy(dtype=float)
-    production = np.asarray(production, dtype=float)
-    months = pd.to_datetime(result["time"]).dt.to_period("M")
+    useful, durations, loads, month_masks = _prepared if _prepared is not None else prepare_ideal_monthly_solar(result, config, collector)
+    production = np.maximum(area * useful * durations / 1000, 0.)
     served = np.zeros(len(result), dtype=float)
     dump = np.zeros(len(result), dtype=float)
 
-    for month in months.unique():
-        mask = (months == month).to_numpy()
+    for mask in month_masks:
         monthly_load = float(loads[mask].sum())
         monthly_production = float(production[mask].sum())
         monthly_used = min(monthly_load, monthly_production)
@@ -1061,7 +1121,7 @@ def optimize_tes_design(base_result, payload, base_collector, base_config):
     return optimized
 
 
-def calculate_collector_area_sweep(base_result, payload, base_collector, base_config):
+def calculate_collector_area_sweep(base_result, payload, base_collector, base_config, *, _prepared=None):
     """Find minimum collector area with an ideal monthly TES assumption."""
     supply_temp = to_number(payload, "tesSupplyTemp", base_config.t_tes_max_c)
     return_temp = to_number(payload, "tesReturnTemp", base_config.t_tes_min_c)
@@ -1081,12 +1141,13 @@ def calculate_collector_area_sweep(base_result, payload, base_collector, base_co
         raise ValueError("TES 공급수온도는 환수온도보다 높아야 합니다.")
 
     candidate_config = replace(base_config, t_tes_min_c=return_temp, t_tes_max_c=supply_temp)
+    prepared = _prepared if _prepared is not None else prepare_ideal_monthly_solar(base_result, candidate_config, base_collector)
     reg_need = float(base_result["REG_HX_HEAT_NEED_kWh"].sum(skipna=True))
     area_designs = []
 
     def evaluate(area):
         trial = simulate_ideal_monthly_tes(
-            base_result, candidate_config, base_collector, area
+            base_result, candidate_config, base_collector, area, _prepared=prepared
         )
         solar_share = trial["tesToRegTotal"] / reg_need if reg_need > 0 else 0.0
         monthly_coverage = monthly_coverage_metrics(base_result, trial["tesToReg"])
@@ -1262,6 +1323,9 @@ def upload_weather(headers, body):
 
 
 def substep_trace(payload):
+    if (payload.get('request') or {}).get('studyProfile'):
+        raise ValueError('현재 고정유량 연간 자료의 내부 시간단계 추적값은 게시되지 않았습니다. 이전 모델로 재계산하지 않습니다.')
+    require_dong_request(payload)
     if "times" in payload:
         return substep_windows(payload)
     request = payload.get("request")
@@ -1289,6 +1353,7 @@ def substep_trace(payload):
 
 
 def substep_windows(payload):
+    require_dong_request(payload)
     request = payload.get("request")
     if not isinstance(request, dict) or not payload.get("times"):
         raise ValueError("계산 조건과 선택 시점이 필요합니다.")
@@ -1334,7 +1399,18 @@ def substep_windows(payload):
     return {"traces": traces}
 
 
-def simulate(payload):
+def _legacy_annual_load(payload):
+    require_dong_request(payload)
+    automatic_design = None
+    if payload.get('regenSizingMode') == 'annual-auto':
+        from backend.automatic_regenerator_design import published_designs, TRANSFER_SOURCE
+        designs=published_designs(payload)
+        selected=next((c for c in designs['cases'] if c['ntu']==payload.get('dongNTU') and c['selectable']),None)
+        if selected is None:
+            raise ValueError('이 NTU 시나리오는 자동 설계의 연간 합격 기준을 충족하지 못했습니다.')
+        automatic_design = selected
+        # Never trust an installed count from the client in automatic mode.
+        payload=dict(payload,regenInstalledModules=selected['installedModules'],dongTransferSource=TRANSFER_SOURCE)
     collector_type, collector, config = build_configs(payload)
     weather_file = resolve_weather_file(payload)
     load_config = replace(
@@ -1349,14 +1425,46 @@ def simulate(payload):
     if cached_load is not None:
         result, summary = cached_load
     else:
+        if os.environ.get("VERCEL"):
+            raise ValueError(
+                "이 입력과 정확히 일치하는 연간 검토 결과가 없습니다. 운영 서버의 실행시간 제한 때문에 "
+                "다른 입력의 결과로 대체하지 않습니다. 서울·마닐라 / 중형 오피스 / 기본 운전조건 / "
+                "자동 대수 산정의 연간 검증 시나리오를 확인하거나, "
+                "변경한 입력은 로컬에서 전체 계산·검토 후 게시해 주세요."
+            )
         result, summary = run_simulation(
             weather_file,
             collector_type,
             config=load_config,
             collector=load_collector,
         )
+    return payload, collector, config, result, summary, cache_key, cached_load, automatic_design
+
+
+def simulate(payload):
+    from backend.solar_result_cache import cached_result, remember_result
+    key, cached = cached_result(payload)
+    if cached is not None:
+        return cached
+    response = _simulate_uncached(payload)
+    return remember_result(key, response)
+
+
+def _simulate_uncached(payload):
+    fixed_flow_study = payload.get('studyProfile') is not None
+    if fixed_flow_study:
+        from backend.dong_solar_bridge import load_for_solar
+        _, collector, config, result, summary, study_record = load_for_solar(payload)
+        cache_key = study_record['inputKey']
+        cached_load = (result, summary)
+        automatic_design = None
+    else:
+        payload, collector, config, result, summary, cache_key, cached_load, automatic_design = _legacy_annual_load(payload)
     base_result = result
-    best_case, area_designs = calculate_collector_area_sweep(base_result, payload, collector, config)
+    solar_config = replace(config, t_tes_min_c=to_number(payload, 'tesReturnTemp', config.t_tes_min_c),
+                           t_tes_max_c=to_number(payload, 'tesSupplyTemp', config.t_tes_max_c))
+    prepared_solar = prepare_ideal_monthly_solar(base_result, solar_config, collector)
+    best_case, area_designs = calculate_collector_area_sweep(base_result, payload, collector, config, _prepared=prepared_solar)
     result = best_case["result"]
     best = best_case["best"]
     row = summary.iloc[0].to_dict()
@@ -1373,7 +1481,32 @@ def simulate(payload):
     row["DEHUMIDIFICATION_ACHIEVEMENT"] = dehumidification["dehumidificationAchievement"]
     target_unmet_hours = float(row.get("TARGET_HUMIDITY_UNMET_hours", 0) or 0)
     solar_share = tes_to_reg / reg_need if reg_need > 0 else 0
-    warnings = empirical_warnings(payload)
+    warnings = [] if fixed_flow_study else empirical_warnings(payload)
+    if fixed_flow_study:
+        warnings.extend([
+            '재생부는 Dong 교차류 수치해석(30×30), 모듈당 공기·용액 각각 0.05016375 kg/s, L/G 1.0, 입력 용액온도 고정 조건입니다. 설치 대수는 연간 고정하고 가동 대수·시간 비율로 부하를 맞춥니다.',
+            'NTU 0.155187은 Fig.10 기반 추정값이며 실측값이나 논문에 공개된 확정 설계값이 아닙니다. 최소 설치 대수·격자 독립성·실장 성능은 보장하지 않습니다.',
+            '집열기 면적은 Dong 재생열 부하와 시간별 집열량을 연결해, 부하가 있는 모든 달의 목표 재생열 커버율을 만족하도록 초기 산정합니다.',
+            'TES는 같은 달 안에서 손실·용량·충방전 제한 없이 열을 이용하는 이상적 가정입니다. 월간 이월은 없으며 실제 TES 크기·시간별 열 자립·열교환기 접근온도는 검증하지 않습니다. 부족열은 보조열원으로 공급합니다.',
+        ])
+        if config.t_tes_max_c <= config.t_reg_in_target_c:
+            warnings.append('TES 공급 온도가 재생 공급 용액 온도 이하입니다. 표시 커버율은 이상적 에너지량 기준이며 실제 온도 구동력을 보장하지 않습니다. 실제 설계에는 더 높은 열원 온도 또는 추가 승온이 필요합니다.')
+    if automatic_design is not None:
+        warnings.append('설치 대수는 연간 기상·모듈 성능에서 자동 산정한 15×15 격자 추정 후보입니다. 전역 최소 대수·격자 수렴·실제 장치 성능을 확정한 결과가 아닙니다.')
+        if automatic_design.get('numericalWarning'):
+            warnings.append(automatic_design['numericalWarning'])
+    if config.reg_model == "dong-numerical":
+        if not fixed_flow_study:
+            warnings.append(f"우리 시스템의 장치 조건에 Dong 교차류 보존식(Le=1)을 적용했습니다. 설정 L/G={config.reg_fixed_lg:g}, 용액온도 {config.reg_temp_min_c:g}~{config.reg_temp_max_c:g}°C를 사용하며 Dong 실험장치의 유량·온도·NTU를 강제하지 않습니다.")
+            warnings.append("전달계수는 명시적으로 입력한 시스템 Km·유효 접촉면적 또는 기준 NTU입니다. 현재 입력 방식은 Km×면적 일정 가정이며, 다른 유량·온도에서의 전달계수 변화를 자동 추정하지 않습니다. 논문 그림 보정값은 운영 계산에 사용하지 않습니다.")
+        if config.reg_installed_modules is not None and not fixed_flow_study:
+            warnings.append(f"추정 시나리오: 설치 {config.reg_installed_modules}대를 연간 고정합니다. 허용 구간 내 공기유량 3수준과 공급온도 3수준(자동 모드)을 탐색합니다. 가동 대수와 가동률은 별개이며, 팬·펌프·가열 에너지 최적화나 실장 성능 검증 결과가 아닙니다.")
+        warnings.append(f"공통 용액 물성은 Pátek–Klomfar 기반이며, 탱크 주변은 {config.solution_tank_ambient_c:g}°C의 일정한 실내 조건으로 가정했습니다. 실제 열원·냉각기 용량과 결정화 안전성은 별도 검증이 필요합니다.")
+        warnings.append("급기 습도 미충족 시간은 시간별 평균 급기 상태로 판정합니다. 부분시간의 농도 보호 정지·재생 용량 부족은 별도로 적산하므로, 습도 미충족 0 h가 모든 순간의 목표 충족을 뜻하지 않습니다.")
+        warnings.append("유지한 Park 제습 모델의 기존 유효도 보정 규칙과 제습·재생 평형물성 차이는 추가 원문·실험 검증이 남아 있습니다. 현재 결과를 실제 장치 성능 검증으로 사용하지 마세요.")
+        rejected = int(result.attrs.get('regenerator_rejected_candidates',0))
+        if rejected:
+            warnings.append(f"Dong 증기 단상 모델에서 과포화가 발생한 운전 후보 {rejected}개를 제외했습니다. 가능한 온도를 재선정하며, 유효 후보가 없으면 재생 정지·용량 부족으로 기록합니다. 이는 시간 수가 아닌 후보 계산 횟수입니다.")
     capacity_hours = float(result["REG_CAPACITY_DEFICIT_HOURS"].sum())
     target_capacity_hours = float(result["REG_TARGET_CAPACITY_DEFICIT_HOURS"].sum())
     protection_hours = float(result["ABS_PROTECTION_HOURS"].sum())
@@ -1412,6 +1545,8 @@ def simulate(payload):
     monthly_candidate_cache = {}
     regen_design = {key.removeprefix("REG_DESIGN_"): clean_value(value)
                     for key,value in row.items() if key.startswith("REG_DESIGN_")}
+    if payload.get('regenSizingMode') == 'annual-auto':
+        regen_design['sizingMode']='annual-verified-auto'
     if regen_design.get("limited"):
         warnings.append("허용 용액온도·농도에서 재생이 불가능한 외기조건이 있습니다. 풍량 증설만으로 해결되지 않으며 결과를 목표 충족으로 간주하지 마세요.")
 
@@ -1419,7 +1554,7 @@ def simulate(payload):
         cache_key = candidate["collectorArea"]
         if cache_key not in monthly_candidate_cache:
             dispatch = simulate_ideal_monthly_tes(
-                base_result, config, collector, candidate["collectorArea"]
+                base_result, solar_config, collector, candidate["collectorArea"], _prepared=prepared_solar
             )
             candidate_result = apply_tes_dispatch(
                 base_result, dispatch, 0.0
@@ -1465,9 +1600,29 @@ def simulate(payload):
 
     return {
         "warnings": warnings,
+        "regeneratorModel": {
+            "name": config.reg_model,
+            "provenance": result.attrs.get("regenerator_model_provenance"),
+            "calibration": result.attrs.get("regenerator_calibration"),
+            "rejectedCandidates": result.attrs.get("regenerator_rejected_candidates", 0),
+            "tankAmbientC": config.solution_tank_ambient_c,
+            "deviceValidated": False,
+            "installedModules": config.reg_installed_modules,
+            "sizingMode": "annual-fixed-flow-estimated" if fixed_flow_study else ("annual-verified-auto" if payload.get('regenSizingMode') == 'annual-auto' else "fixed-user-scenario"),
+            "controller": "fixed module flows and temperature; staging + time duty" if fixed_flow_study else "fixed-bank; staging + 3 flow levels, then temperature; time-duty below minimum",
+            "activeModulesPeak": int(result.REG_ACTIVE_MODULE_COUNT_PEAK.max()),
+            "activeModuleOnHours": result.attrs.get('reg_active_module_on_hours',{}),
+            "airOnPeakKgS": float(result.REG_AIR_ON_PEAK_kg_s.max()),
+            "airHourlyMeanPeakKgS": float(result.REG_AIR_IN_mdot_kg_s.max()),
+            "solutionOnPeakKgS": float(result.REG_SOL_ON_PEAK_kg_s.max()),
+            "solutionHourlyMeanPeakKgS": float(result.REG_SOL_IN_mdot_kg_s.max()),
+            "capacityDeficitHours": capacity_hours,
+            "protectionHours": protection_hours,
+        },
         "loadCache": {"hit": cached_load is not None, "key": cache_key,
-                      "scope": "default-annual-ld", "solarSizing": "live"},
-        "traceRequest": payload,
+                      "scope": "dong30-fixed-flow-annual" if fixed_flow_study else "versioned-exact-input-annual-ld", "solarSizing": "live"},
+        "traceRequest": None if fixed_flow_study else payload,
+        "traceUnavailableReason": "이 연간 자료에는 내부 시간단계 추적값이 게시되지 않았습니다. 시간별 결과를 표시하며 이전 모델로 재계산하지 않습니다." if fixed_flow_study else None,
         "summary": {key: clean_value(value) for key, value in row.items()},
         "monthly": monthly_rows(result),
         "solutionConcentrationDrilldown": solution_concentration_drilldown(result),
@@ -1576,7 +1731,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if path not in {"/calculate", "/api/simulate", "/api/substep-trace", "/api/weather-preview", "/api/weather-upload"}:
+        if path not in {"/calculate", "/api/simulate", "/api/substep-trace", "/api/weather-preview", "/api/weather-upload", "/api/auto-design", "/api/dong-study"}:
             self.send_error(404)
             return
 
@@ -1598,10 +1753,21 @@ class Handler(SimpleHTTPRequestHandler):
                 response = upload_weather(self.headers, raw_body)
             else:
                 payload = json.loads(raw_body or b"{}")
-                response = substep_trace(payload) if path == "/api/substep-trace" else weather_preview(payload) if path == "/api/weather-preview" else simulate(payload)
+                if path == '/api/dong-study':
+                    from backend.dong_study_api import public_lookup as lookup
+                    response=lookup(payload)
+                elif path == '/api/auto-design':
+                    from backend.automatic_regenerator_design import published_designs
+                    response=published_designs(payload)
+                else:
+                    response = substep_trace(payload) if path == "/api/substep-trace" else weather_preview(payload) if path == "/api/weather-preview" else simulate(payload)
             body = json.dumps(response, ensure_ascii=False).encode("utf-8")
+            from backend.http_response import encode_body
+            body,encoding=encode_body(body,'application/json',self.headers.get('Accept-Encoding',''))
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Vary", "Accept-Encoding")
+            if encoding:self.send_header("Content-Encoding",encoding)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

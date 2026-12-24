@@ -1,0 +1,5 @@
+# Keep the byte-level model signatures stable on all platforms.
+backend/*.py -text
+backend/*.c -text
+backend/annual_data/*.xz binary
+*.epw.gz binary

@@ -380,6 +380,8 @@ const defaults = {
   absSolutionTemp: 25,
   absTempMode: "auto",
   regenTemp: 59.4,
+  dongNTU: "",
+  regenInstalledModules: "",
   collectorType: "evacuated",
   solutionMode: "fixed",
   lgMode: "auto",
@@ -431,6 +433,8 @@ const fields = [
   "absSolutionTemp",
   "absTempMode",
   "regenTemp",
+  "dongNTU",
+  "regenInstalledModules",
   "collectorType",
   "solutionMode",
   "lgMode",
@@ -692,7 +696,12 @@ function readInputs() {
   const regenParams = new URLSearchParams(window.location.search);
   data.regenSizingMode = regenParams.get("regenSizingMode") || "load";
   data.regenLgRatio = Number(regenParams.get("regenLgRatio") ?? 1.2);
-  // Regeneration capacity is load-sized; retired ratio limits are not forwarded.
+  data.dongNTU = $("dongNTU").value === "" ? null : Number($("dongNTU").value);
+  data.regenInstalledModules = $("regenInstalledModules").value === "" ? null : Number($("regenInstalledModules").value);
+  data.regenerationModel = "dong-numerical";
+  data.dongTransferSource = data.regenSizingMode === "annual-auto"
+    ? "R005 automatic sizing; user-approved ESTIMATED NTU; constant Km*A; NOT measured design"
+    : "R003 user-approved ESTIMATED scenario; constant Km*A; NOT measured design";
   return data;
 }
 
@@ -701,8 +710,8 @@ function updateRegeneratorMode() {
   $("regenTemp").readOnly = automatic;
   $("regenTemp").classList.toggle("is-readonly", automatic);
   $("regenModeNote").textContent = automatic
-    ? "자동제어: 용액 농도 저하량에 따라 실험식 범위 48.5~59.4 °C에서 재생온도를 조절하고, 제습 목표 미달 시 59.4 °C까지 올립니다. 아래 온도값은 자동제어 상한입니다."
-    : "입력값 고정: 사용자가 지정한 재생기 입구 용액온도를 전 운전시간에 적용합니다. 현재 실험식 권장 범위는 48.5~59.4 °C입니다.";
+    ? "Dong 수치해석: 고정 설치 대수 안에서 가동 대수와 모듈당 유량을 조절하고, 부족하면 공급 용액온도를 높입니다. 유량·온도 각각 3수준 탐색이며 에너지 최적제어는 아닙니다."
+    : "Dong 수치해석: 입력한 공급 용액온도를 유지하며 가동 대수·유량·가동률을 조절합니다. 48.5~59.4 °C는 유지한 장치 조건이며 Dong의 보편적 검증범위가 아닙니다.";
 }
 
 function validateDesignInputs(input) {
@@ -724,6 +733,8 @@ function validateDesignInputs(input) {
   const messages = checks
     .filter(([key]) => !Number.isFinite(input[key]) || (["parkingArea", "parkingCollectorCoverage"].includes(key) ? input[key] < 0 : input[key] <= 0))
     .map(([, label]) => `${label}값을 올바른 숫자로 입력하세요.`);
+  if (!(input.dongNTU > 0) || input.dongNTU > 15) messages.push("기준 NTU를 선택하세요. 추정값이며 검증된 장치 설계값이 아닙니다.");
+  if (input.regenSizingMode !== "annual-auto" && (!Number.isInteger(input.regenInstalledModules) || input.regenInstalledModules < 1)) messages.push("비교 운전의 설치 대수를 입력하세요. 기본 홈페이지에서는 자동 산정합니다.");
 
   if (!input.simulationMonths.length) {
     messages.push("월별 다중선택에서는 계산할 월을 하나 이상 선택하세요.");
@@ -740,8 +751,7 @@ function validateDesignInputs(input) {
   }
   if (Number.isFinite(input.airflow) && Number.isFinite(input.lgRatio)) {
     const absorberModules = parallelModuleCount(input.airflow, input.lgRatio, 0.15, 0.73, 0.63, 2.08);
-    const regeneratorModules = parallelModuleCount(input.airflow, input.lgRatio, 0.24, 0.4, 0.26, 0.48);
-    if (!absorberModules || !regeneratorModules) {
+    if (!absorberModules) {
       messages.push("현재 처리풍량과 L/G로는 모듈을 실험식 권장 유량 범위 안에 구성할 수 없습니다.");
     }
   }
@@ -863,7 +873,7 @@ function empiricalWarnings(input) {
     },
     {
       ok: input.regenTemp >= 48.5 && input.regenTemp <= 59.4,
-      text: `재생부 입구 용액 목표온도 ${formatNumber(input.regenTemp, 1)} °C는 실험식 권장 범위 48.5~59.4 °C를 벗어납니다.`,
+      text: `재생부 입구 용액 목표온도 ${formatNumber(input.regenTemp, 1)} °C는 유지한 장치 설정 범위 48.5~59.4 °C를 벗어납니다.`,
     },
     {
       ok: input.lgRatio >= 1 && input.lgRatio <= 3,
@@ -1900,6 +1910,8 @@ async function runCalculation() {
             ldPerformance: result.ldPerformance,
             unmetTrend: result.unmetTrend,
             traceRequest: result.traceRequest,
+            warnings: result.warnings,
+            regeneratorModel: result.regeneratorModel,
             ldUsageHeatmap: result.ldUsageHeatmap,
             regUsageHeatmap: result.regUsageHeatmap,
             areaResults: result.areaResults || result.candidates || [],
@@ -2033,6 +2045,10 @@ function bindEvents() {
 const calculationBootstrap = window.__CALCULATION_BOOTSTRAP__;
 setDefaults();
 const deepLinkParams = new URLSearchParams(window.location.search);
+if (deepLinkParams.get("regenSizingMode") === "annual-auto") {
+  $("regenInstalledModules").readOnly = true;
+  $("regenInstalledModules").classList.add("is-readonly");
+}
 const requestedWeatherMode = deepLinkParams.get("weatherMode");
 if (["standard", "upload"].includes(requestedWeatherMode)) {
   $("weatherInputMode").value = requestedWeatherMode;
@@ -2064,6 +2080,7 @@ if (requestedBuildingUse || requestedBuildingSize || requestedBuildingInputMode)
   "targetAbsHumidity", "targetHumidityTolerance", "solutionConcentration",
   "lgRatio", "absSolutionTemp", "regenTemp", "targetSolarShare", "tesSupplyTemp", "tesReturnTemp",
   "buildingArea", "parkingArea", "parkingCollectorCoverage", "operationHours", "airflow",
+  "dongNTU", "regenInstalledModules",
 ].forEach((field) => {
   const value = deepLinkParams.get(field);
   if (value !== null && Number.isFinite(Number(value))) $(field).value = value;

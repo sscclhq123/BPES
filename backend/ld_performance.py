@@ -17,6 +17,17 @@ def area_ratio(collector_area, building_area):
 
 
 def ld_performance(result):
+    def reference_departure(frame):
+        # Old, untagged snapshots are historical Liu logs. New engine rows are
+        # explicitly tagged; never test Dong predictions against Liu's bounds.
+        models = frame.get('REG_MODEL', pd.Series('liu-2011',index=frame.index))
+        dong = models.eq('dong-numerical')
+        outside_liu = (~frame['Ta_degC'].between(30.3, 36.6) |
+                       ~(frame['OA_w_kgkg'] * 1000).between(10.5, 22.0))
+        outside_dong = (~frame['Ta_degC'].between(31.5, 32.3) |
+                        ~(frame['OA_w_kgkg'] * 1000).between(19.6, 22.4))
+        return outside_dong.where(dong,outside_liu)
+
     def aggregate(frame):
         dt = frame['dt_h']
         absorbed = frame['ABS_WATER_ABSORB_kg_h'] * dt
@@ -24,8 +35,7 @@ def ld_performance(result):
         released = frame['REG_WATER_DESORB_kg_h'] * dt
         heat = frame['REG_HX_HEAT_NEED_kWh'].sum()
         on_hours = frame['REG_DUTY_FRACTION'] * dt
-        outside = (~frame['Ta_degC'].between(30.3, 36.6) |
-                   ~(frame['OA_w_kgkg'] * 1000).between(10.5, 22.0))
+        outside = reference_departure(frame)
         ratio = lambda a, b: float(a / b) if b > 1e-9 else None
         return {
             'absorbedKg': float(absorbed.sum()),
@@ -50,8 +60,7 @@ def ld_performance(result):
     target = result['TARGET_MOISTURE_REMOVAL_kg_h'] * dt
     served = pd.concat([absorbed, target], axis=1).min(axis=1)
     on = result['REG_DUTY_FRACTION'] * dt
-    outside = (~result['Ta_degC'].between(30.3, 36.6) |
-               ~(result['OA_w_kgkg'] * 1000).between(10.5, 22.0))
+    outside = reference_departure(result)
     # Append outdoor conditions; retain indices 0..7 for older consumers.
     hourly = [[str(t), *[round(float(v), 8) if pd.notna(v) and math.isfinite(float(v)) else None for v in values]]
               for t, *values in zip(result['time'], absorbed, released, target,
@@ -64,7 +73,14 @@ def ld_performance(result):
         effectiveness = {'version': 1, 'rows': [
             [str(t), *[float(v) for v in values]]
             for t, *values in zip(result['time'], *(result[c] for c in columns))]}
-    return {'effectiveness': effectiveness, 'hourlyVersion': 2, 'hourly': hourly, 'total': aggregate(result), 'monthly': [
+    reference = {
+        'activeModel': 'dong-numerical' if result.get('REG_MODEL',pd.Series(dtype=str)).eq('dong-numerical').all() and 'REG_MODEL' in result else 'historical-liu',
+        'kind': 'experimental-inlet-reference-not-validated-domain',
+        'dong-numerical': {'temperatureC':[31.5,32.3],'humidityGKg':[19.6,22.4],
+                          'source':'Dong2019 Table1 mean ± reported variation'},
+        'historical-liu': {'temperatureC':[30.3,36.6],'humidityGKg':[10.5,22.0]},
+    }
+    return {'weatherReference':reference,'effectiveness': effectiveness, 'hourlyVersion': 2, 'hourly': hourly, 'total': aggregate(result), 'monthly': [
         {'month': int(month), **aggregate(frame)}
         for month, frame in result.groupby(months, sort=True)
     ]}

@@ -1,0 +1,5 @@
+[project]
+name = "saldop-calculation-service"
+version = "0.0.0"
+requires-python = "==3.12.*"
+dependencies = ["numpy==2.3.5", "pandas==2.2.3"]

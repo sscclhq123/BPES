@@ -8,3 +8,11 @@ __pycache__/
 # Generated calculation outputs
 backend/outputs/
 backend/outputs_check/
+
+# Materialized by scripts/build_r020_release.py
+backend/dong_study_results/
+backend/prepared_artifacts.json
+backend/native/
+/public/
+/.venv/
+/.vercel/

@@ -8,7 +8,10 @@ import LdFlowDiagnostics,{type FlowData} from "./LdFlowDiagnostics";
 import LdSchematic from "./LdSchematic";
 import LdPerformance, {type PerformanceData} from "./LdPerformance";
 
-type View = "intro" | "overview" | "wizard" | "calculating" | "result";
+type View = "intro" | "overview" | "wizard" | "autosizing" | "auto-results" | "calculating" | "result";
+type AutoDesignCase = {city:string;ntu:number;installedModules:number|null;status:string;selectable:boolean;metrics?:{capacityDeficitHours:number;protectionHours:number;humidityUnmetHours:number};reason?:string;numericalWarning?:string};
+type StudyCase={city:string;temperatureC:number;status:string;reason?:string;warnings?:string[];metrics?:Record<string,number|boolean|null>;monthly?:Array<Record<string,number>>};
+const studyProfile="R012-dong30-fixed-flow-estimated-ntu-v1";
 type HeatmapDay = {day:number;hours:number[]};
 type HeatmapWeek = {week:number;hours:number[];days?:HeatmapDay[]};
 type HeatmapMonth = {month:number;hours:number[];weeks?:HeatmapWeek[]};
@@ -17,14 +20,18 @@ type ConcentrationHour = {hour:number;value:number};
 type ConcentrationDay = {day:number;hours:ConcentrationHour[]};
 type ConcentrationMonth = {month:number;days:ConcentrationDay[]};
 type CalculationRegion = { ldFlowHourly?:FlowData; traceRequest?:Record<string,unknown>; key:string; label:string; best:Record<string,number|string|boolean>; monthly:Array<Record<string,number|string>>; weatherMonthly?:WeatherMonth[]; weatherHourly?:Array<{month:number;day:number;hour:number;outdoorTemp:number;outdoorHumidity:number;irradiance:number;duration:number}>; solutionConcentrationDrilldown?:ConcentrationMonth[]; unmetTrend?:Record<string,unknown>; ldUsageHeatmap?:HeatmapMonth[]; regUsageHeatmap?:HeatmapMonth[]; areaResults?:Array<Record<string,unknown>> };
-type CalculationSummary = { primaryKey:string; regions:(CalculationRegion&{ldPerformance?:PerformanceData})[]; failedCount:number };
+type TemperatureCandidate = {regenTemp:number;tesSupplyTemp:number;status:string;collectorArea?:number;monthlyMinimumCoverage?:number;heatingKWh?:number;humidityUnmetHours?:number;reason?:string};
+type TemperatureSelection = {mode:string;selectedRegenTemp:number;selectedTesSupplyTemp:number;candidates:TemperatureCandidate[];note?:string};
+type CalculationSummary = { primaryKey:string; regions:(CalculationRegion&{temperatureSelection?:TemperatureSelection;ldPerformance?:PerformanceData;warnings?:string[];regeneratorModel?:Record<string,unknown>})[]; failedCount:number;failures?:Array<{key:string;label:string;reason:string}> };
 type Design = {
   weatherMode: "standard" | "upload"; weatherDataset: string; weatherDatasets: string[]; analysisPeriod: "annual" | "custom"; simulationMonths: number[];
   buildingInputMode: "template" | "custom"; buildingUse: string; buildingSize: string; mallParking: "no" | "yes";
   buildingArea: number; parkingArea: number; parkingCollectorCoverage: number; operationHours: number; airflow: number;
-  targetAbsHumidity: number; targetHumidityTolerance: number; solutionConcentration: number; lgRatio: number; absSolutionTemp:number; regenTemp: number;
+  targetAbsHumidity: number; targetHumidityTolerance: number; solutionConcentration: number; lgRatio: number; absSolutionTemp:number; regenTemp: number|"";
   ldDesignMode:"auto"|"manual";
+  regenTemperatureMode:"regional-auto"|"manual";
   regenLgRatio:number;
+  dongNTU:number|""; regenInstalledModules:number|"";
   lgMode:"auto"|"fixed"; absTempMode:"auto"|"fixed"; regenMode:"auto"|"fixed";
   collectorType: string; targetSolarShare: number | ""; tesSupplyTemp: number; tesReturnTemp: number;
 };
@@ -32,9 +39,10 @@ type Design = {
 const initialDesign: Design = {
   weatherMode: "standard", weatherDataset: "seoul_epw", weatherDatasets: ["seoul_epw"], analysisPeriod:"annual", simulationMonths:Array.from({length:12},(_,index)=>index+1), buildingInputMode: "template", buildingUse: "", buildingSize: "", mallParking: "no",
   buildingArea: 4982, parkingArea: 1800, parkingCollectorCoverage: 35, operationHours: 9, airflow: 7745,
-  targetAbsHumidity: 10, targetHumidityTolerance: 0.5, solutionConcentration: 38, lgRatio: 1, absSolutionTemp:25, regenTemp: 59.4,
-  ldDesignMode:"auto", lgMode:"auto", absTempMode:"auto", regenMode:"auto",
-  regenLgRatio:1.2,
+  targetAbsHumidity: 10, targetHumidityTolerance: 0.5, solutionConcentration: 38, lgRatio: 1, absSolutionTemp:25, regenTemp: "",
+  ldDesignMode:"auto", regenTemperatureMode:"regional-auto", lgMode:"auto", absTempMode:"auto", regenMode:"auto",
+  regenLgRatio:1,
+  dongNTU:"", regenInstalledModules:"",
   collectorType: "evacuated", targetSolarShare: "", tesSupplyTemp: 60, tesReturnTemp: 45,
 };
 
@@ -42,7 +50,7 @@ const steps = [
   { no: "01", label: "WEATHER", title: "기상데이터를 선택하세요", copy: "표준 TMYx 지역 또는 보유 기상파일을 사용합니다." },
   { no: "02", label: "BUILDING", title: "건물 조건을 설정하세요", copy: "용도와 규모에 따라 최소 외기도입량을 산정합니다." },
   { no: "03", label: "LD DESIGN", title: "LD 산정 방식을 선택하세요", copy: "요구조건만 입력해 자동 산정하거나, 사용자 지정 운전조건을 적용합니다." },
-  { no: "04", label: "SOLAR / TES", title: "태양열 목표를 설정하세요", copy: "목표 재생열 커버율과 TES 온도조건을 입력합니다." },
+  { no: "04", label: "SOLAR / TES", title: "태양열 설계 조건을 설정하세요", copy: "Dong 재생열 요구량과 태양열 공급을 연결해 목표 커버율에 필요한 집열기 면적을 산정합니다." },
 ];
 
 const regionGeo:Record<string,{name:string;country:string;coordinates:[number,number];korea?:boolean}>= {
@@ -63,9 +71,13 @@ export default function Home() {
   const [resultSummary, setResultSummary] = useState<CalculationSummary | null>(null);
   const [calculationError, setCalculationError] = useState("");
   const [batchProgress,setBatchProgress]=useState<Array<{label:string;status:string;error:string}>>([]);
+  const [autoCases,setAutoCases]=useState<AutoDesignCase[]>([]);
+  const [studyCases,setStudyCases]=useState<StudyCase[]>([]);
+  const [autoBase,setAutoBase]=useState<Design|null>(null);
   const screenRef = useRef<HTMLElement>(null);
   const progress = view === "intro" ? 0 : view === "wizard" ? step + 1 : 4;
-  const ldRangeError = design.solutionConcentration<36.4||design.solutionConcentration>39||design.lgRatio<1||design.lgRatio>3||design.absSolutionTemp<20||design.absSolutionTemp>31.4||design.regenTemp<48.5||design.regenTemp>59.4||design.regenLgRatio<.65||design.regenLgRatio>2;
+  const ldRangeError = design.solutionConcentration<=36.4||design.solutionConcentration>39||design.lgRatio<1||design.lgRatio>3||design.absSolutionTemp<20||design.absSolutionTemp>31.4||(design.regenTemperatureMode==="manual"&&(design.regenTemp===""||!Number.isFinite(design.regenTemp)||design.regenTemp<50||design.regenTemp>70));
+  const solarRangeError = design.targetSolarShare===""||!Number.isFinite(design.targetSolarShare)||design.targetSolarShare<1||design.targetSolarShare>100||!Number.isFinite(design.tesReturnTemp)||(design.regenTemperatureMode==="regional-auto"?design.tesReturnTemp>=65:!Number.isFinite(design.tesSupplyTemp)||design.tesSupplyTemp<=design.tesReturnTemp);
 
   const reset = useCallback(() => { setDesign(initialDesign); setWeatherFile(null); setResultSummary(null); setCalculationError(""); setStep(0); setView("intro"); }, []);
   const moveTo = useCallback((next: View) => {
@@ -82,14 +94,14 @@ export default function Home() {
   useEffect(() => {
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     animate(".screen-reveal", { opacity:{from:0,to:1}, translateY:{from:16,to:0}, delay:stagger(55), duration:520, ease:"out(4)" });
-    animate(".dial-ring-a", { rotate:360, duration:view === "calculating" ? 1500 : 18000, loop:true, ease:"linear" });
-    animate(".dial-ring-b", { rotate:-360, duration:view === "calculating" ? 2300 : 24000, loop:true, ease:"linear" });
+    animate(".dial-ring-a", { rotate:360, duration:view === "calculating" || view === "autosizing" ? 1500 : 18000, loop:true, ease:"linear" });
+    animate(".dial-ring-b", { rotate:-360, duration:view === "calculating" || view === "autosizing" ? 2300 : 24000, loop:true, ease:"linear" });
     animate(".pulse-dot", { scale:[{to:.4,duration:500},{to:1,duration:800}], opacity:[{to:.25,duration:500},{to:1,duration:800}], delay:stagger(70,{from:"center"}), loop:true, ease:"inOut(3)" });
   }, [step, view]);
 
   useEffect(() => {
     const receiveResult = (event:MessageEvent) => {
-      if (!["https://salddp.vercel.app","https://saldop.vercel.app"].includes(event.origin)) return;
+      if (event.origin !== window.location.origin) return;
       if (event.data?.type === "saldop:calculation-progress") {setBatchProgress(event.data.regions||[]);setCalculationError("");}
       if (event.data?.type === "saldop:calculation-complete") {
         if(event.data.summary?.failedCount){setCalculationError("모든 지역이 완료되지 않았습니다.");return;}
@@ -103,22 +115,69 @@ export default function Home() {
     return ()=>window.removeEventListener("message",receiveResult);
   },[]);
 
-  const update = <K extends keyof Design>(key: K, value: Design[K]) => setDesign((current) => ({ ...current, [key]:value }));
-  const startCalculation = () => {
-    if (design.targetSolarShare === "" || design.targetSolarShare <= 0 || design.targetSolarShare > 100) return;
-    setResultSummary(null); setCalculationError("");
-    setView("calculating");
+  const update = <K extends keyof Design>(key: K, value: Design[K]) => setDesign((current) => ({ ...current, [key]:value,
+    ...(key==="regenTemp"&&typeof value==="number"&&Number.isFinite(value)?{tesSupplyTemp:value+5}:{}) }));
+  const startCalculation = async () => {
+    if (ldRangeError || solarRangeError) return;
+    setResultSummary(null); setCalculationError(""); setStudyCases([]);setAutoBase(design);
+    setView("autosizing");
+    try {
+      if(design.weatherMode!=="standard")throw new Error("업로드 기상의 자동 설계는 별도 연간 계산·검토가 필요합니다. 다른 기상의 대수를 대신 적용하지 않습니다.");
+      const regions:CalculationSummary['regions']=[];
+      const failures:NonNullable<CalculationSummary['failures']>=[];
+      setBatchProgress(design.weatherDatasets.map(city=>({label:regionGeo[city].name,status:'대기',error:''})));
+      for(const city of design.weatherDatasets){
+        const automatic=design.regenTemperatureMode==='regional-auto';
+        setBatchProgress(current=>current.map(x=>x.label===regionGeo[city].name?{...x,status:automatic?'60·65·70°C 집열기 면적 비교 중':'집열기 면적 산정 중'}:x));
+        try {
+          const payload={...design,studyProfile,weatherDataset:city,analysisPeriodMode:design.analysisPeriod==='annual'?'annual':'custom',...(!automatic?{tesSupplyTemp:Number(design.regenTemp)+5}:{})};
+          const response=await fetch(automatic?'/api/temperature-design':'/api/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+          const data=await response.json();
+          if(!response.ok||data.error)throw new Error(data.error||'집열기 면적 산정에 실패했습니다.');
+          regions.push({...data,key:city,label:regionGeo[city].name,temperatureSelection:data.temperatureSelection||{mode:'manual',selectedRegenTemp:Number(design.regenTemp),selectedTesSupplyTemp:payload.tesSupplyTemp,candidates:[]}});
+          setBatchProgress(current=>current.map(x=>x.label===regionGeo[city].name?{...x,status:'완료'}:x));
+        } catch(error) {
+          const reason=error instanceof Error?error.message:'계산 응답 확인 실패';
+          failures.push({key:city,label:regionGeo[city].name,reason});
+          setBatchProgress(current=>current.map(x=>x.label===regionGeo[city].name?{...x,status:'미산정',error:reason}:x));
+        }
+      }
+      if(!regions.length)throw new Error(failures.map(r=>`${r.label}: ${r.reason}`).join(' / '));
+      setResultSummary({primaryKey:regions[0].key,regions,failedCount:failures.length,failures});setView('result');
+    }catch(error){setCalculationError(error instanceof Error?error.message:'자동 설계 확인 실패');setView('auto-results');}
   };
   const appUrl = useMemo(() => {
     const params = new URLSearchParams({ ...Object.fromEntries(Object.entries(design).filter(([k,v])=>!["weatherDatasets","simulationMonths"].includes(k)&&v!=="").map(([k,v]) => [k,String(v)])), autorun:design.weatherMode === "standard" ? "1" : "0" });
     if(design.ldDesignMode==="auto"){params.set("regenLgRatio","1.2");}
+    params.set("regenSizingMode","annual-auto");
     design.weatherDatasets.forEach((dataset)=>params.append("weatherDataset",dataset));
     design.simulationMonths.forEach((month)=>params.append("simulationMonth",String(month)));
-    const origin=typeof window!=="undefined"?window.location.origin:"https://salddp.vercel.app";
+    const origin=typeof window!=="undefined"?window.location.origin:"https://saldop.vercel.app";
     return `${origin}/engine/?${params.toString()}`;
   }, [design]);
 
-  if (view === "result" && resultSummary) return <ResultOverview summary={resultSummary} design={design} onReset={reset} />;
+  if (view === "result" && resultSummary) return <ResultOverview summary={resultSummary} design={design} onReset={reset} onCompare={()=>{setStep(3);setView('wizard');}} />;
+
+  if(view==='autosizing')return <main className="entry wizard-screen is-calculating" ref={screenRef} aria-busy="true">
+    <Logo reset={reset} progress={4}/>
+    <section className="wizard-layout">
+      <div className="calculating-copy screen-reveal"><p className="kicker">CALCULATION ENGINE</p><h1>설계 조합을<br/><em>계산하고 있습니다.</em></h1><p>시간별 기상조건과 LD 운전범위, 집열기 면적 후보를 순차적으로 평가합니다.</p></div>
+      <ProgressDial progress={4} mode="calculating"/>
+    </section>
+    <section className="batch-progress" aria-live="polite"><b>모든 지역 계산 완료 후 결과를 표시합니다.</b>{batchProgress.map(r=><p key={r.label}>{r.label} · {r.status}</p>)}</section>
+    <nav className="step-rail">{steps.map(item=><button key={item.no} className="done" disabled><span>{item.no}</span>{item.label}</button>)}</nav>
+  </main>;
+
+  if(view==='auto-results')return <main className="entry auto-design-screen">
+    <Logo reset={reset} progress={4}/>
+    <section><p className="kicker">SOLAR COLLECTOR SIZING</p><h1>태양열 집열기 면적 산정</h1>
+      <p>Dong 연간 재생열 → 시간별 집열량 → 이상적 월간 TES → 목표 커버율 {design.targetSolarShare}%의 최소 집열기 면적</p>
+      {calculationError&&<p role="alert">{calculationError}</p>}
+      <ul aria-live="polite">{batchProgress.map(x=><li key={x.label}>{x.label} · {x.status}</li>)}</ul>
+      <p>사전 계산이 완료되지 않은 LD 조건은 별도 연간 계산이 필요합니다. 다른 온도·규모나 기존 모델 결과를 대신 사용하지 않습니다.</p>
+      <button onClick={()=>{if(autoBase)setDesign(autoBase);setCalculationError('');setStep(3);setView('wizard');}}>입력 조건으로 돌아가기</button>
+    </section>
+  </main>;
 
   if (view === "intro") return (
     <main className="entry intro-screen" ref={screenRef} onClick={() => moveTo("overview")}>
@@ -131,7 +190,7 @@ export default function Home() {
             <span><em>L</em>iquid <em>D</em>esiccant</span>
             <span><em>D</em>esign <em>P</em>rogram.</span>
           </h1>
-          <p className="lede">표준 기상데이터와 건물 용도별 최소 외기도입량을 바탕으로 LD 제습·재생 운전조건을 계산하고, 목표 재생열 커버율에 필요한 태양열 집열기 면적을 제시하는 초기 설계 가이드입니다.</p>
+          <p className="lede">SALDDP는 태양열을 활용한 액체식 제습 시스템의 초기 설계를 돕습니다. 지역과 건물 조건에 따라 필요한 집열기 면적을 산정하고, 월별 재생열 수요와 태양열 공급량을 비교할 수 있습니다.</p>
         </div>
         <ProgressDial progress={0} mode="intro" />
       </section>
@@ -158,10 +217,11 @@ export default function Home() {
           <div className="step-panel screen-reveal">
             <p className="kicker">STEP {current.no} · {current.label}</p><h1>{current.title}</h1><p className="step-copy">{current.copy}</p>
             <StepFields step={step} design={design} update={update} weatherFile={weatherFile} onWeatherFile={setWeatherFile} />
+            {step===2&&<section className="ld-requirements auto-design-note"><h3>재생부 설치 대수 · 내부 자동 산정</h3><p>설치 대수를 직접 입력하지 않습니다. 고정 유량 모듈의 가동 대수·시간 비율로 재생량을 조절합니다. 농도 회복 설정은 1시간입니다.</p><small>60·65·70°C의 지역·규모 조합을 순차 계산합니다. 계산이 끝나지 않은 조건은 대기로 표시합니다.</small></section>}
             <div className="step-actions"><span>{step+1} / 4</span>{step===3?<span className="final-hint">오른쪽 원에서 계산 시작</span>:<span />}</div>
           </div>
         )}
-        <ProgressDial progress={progress} mode={view === "calculating" ? "calculating" : step === 3 ? "ready" : "wizard"} onCalculate={startCalculation} calculateEnabled={design.targetSolarShare!==""&&design.targetSolarShare>0&&design.targetSolarShare<=100} onNext={view === "wizard" && step < 3 && (step!==1 || design.buildingInputMode!=="template" || Boolean(design.buildingUse&&design.buildingSize)) && !(step===2&&ldRangeError) ? ()=>setStep(step+1) : undefined} onPrev={view === "wizard" && step > 0 ? ()=>setStep(step-1) : undefined} buildingUse={design.buildingUse} buildingSize={design.buildingSize} ldError={step===2&&ldRangeError} />
+        <ProgressDial progress={progress} mode={view === "calculating" ? "calculating" : step === 3 ? "ready" : "wizard"} onCalculate={startCalculation} calculateEnabled={!ldRangeError&&!solarRangeError} onNext={view === "wizard" && step < 3 && (step!==1 || design.buildingInputMode!=="template" || Boolean(design.buildingUse&&design.buildingSize)) && !(step===2&&ldRangeError) ? ()=>setStep(step+1) : undefined} onPrev={view === "wizard" && step > 0 ? ()=>setStep(step-1) : undefined} buildingUse={design.buildingUse} buildingSize={design.buildingSize} ldError={step===2&&ldRangeError} />
       </section>
       {view==="calculating"&&<><iframe className="calculation-frame" title="SALDDP 계산 엔진" src={appUrl} onLoad={(event)=>{if(design.weatherMode==="upload"&&weatherFile)event.currentTarget.contentWindow?.postMessage({type:"saldop:weather-file",file:weatherFile},window.location.origin);}}/><section className="batch-progress" aria-live="polite"><b>모든 지역 계산 완료 후 결과를 표시합니다.</b>{batchProgress.map((r,i)=><p key={i}>{r.label} · {r.status}{r.error&&<small> — {r.error}</small>}</p>)}{calculationError&&<><p role="alert">{calculationError}</p><button onClick={()=>{setCalculationError("");(document.querySelector(".calculation-frame") as HTMLIFrameElement)?.contentWindow?.postMessage({type:"saldop:retry-failed"},window.location.origin)}}>실패 지역만 재시도</button></>}</section></>}
       <nav className="step-rail">{steps.map((item,index)=><button key={item.no} className={index===step&&view==="wizard"?"active":index<progress?"done":""} onClick={()=>{if(view==="wizard")setStep(index)}}><span>{item.no}</span>{item.label}</button>)}</nav>
@@ -171,13 +231,34 @@ export default function Home() {
 
 function Logo({ reset, progress=0 }:{ reset:()=>void; progress?:number }) { return <header className="intro-nav screen-reveal"><button className="logo-button" onClick={(event)=>{event.stopPropagation();reset();}}>SALDDP<span>°</span></button><p>Solar + LD<br />Design program</p><div><span>{String(progress).padStart(2,"0")}</span><i style={{"--progress":`${progress*25}%`} as React.CSSProperties}/><span>04</span></div></header>; }
 
+function StudyResult({result:c}:{result:StudyCase}) {
+  const status:Record<string,string>={complete:"연속 1년 계산 완료",pending:"계산 대기",running:"계산 중",failed:"계산 오류 · 재검토 필요","needs-calculation":"별도 연간 계산 필요",infeasible:"재생 구동력 · 조건 재검토 필요","review-required":"연간 판정 미충족 · 검토 필요"};
+  const m=c.metrics;
+  const number=(v:unknown,digits=1)=>typeof v==='number'&&Number.isFinite(v)?v.toLocaleString('ko-KR',{maximumFractionDigits:digits}):'—';
+  return <article className="study-result"><h2>{regionGeo[c.city]?.name||c.city} · {c.temperatureC}°C</h2>
+    <p className="study-status">{status[c.status]||"게시 상태 확인 필요"}</p>{c.reason&&<p>{c.reason}</p>}
+    {c.status==='complete'&&m&&<><div className="study-metrics">
+      <p><b>농도 유지</b>{m.concentrationMaintained?'목표 38% 유지':'목표 미충족'}</p>
+      <p><b>급기 습도 미충족</b>{number(m.humidityUnmetHours,3)} h</p>
+      <p><b>연간 재생 가열량</b>{number(Number(m.heatingKWh)/1000)} MWh</p>
+      <p><b>연간 제습 냉각량</b>{number(Number(m.coolingKWh)/1000)} MWh</p>
+      <p><b>제습 유효도</b>{m.ABSEffectiveness===null?'가동 자료 없음':number(Number(m.ABSEffectiveness)*100,2)+' %'}</p>
+      <p><b>재생 유효도</b>{m.REGEffectiveness===null?'가동 자료 없음':number(Number(m.REGEffectiveness)*100,2)+' %'}</p>
+    </div><p>유효도는 가동 중 유효 구동력에 대한 실제 전달량의 적산 비율입니다. 정지시간을 0%로 넣은 단순 평균이 아닙니다.</p>
+    <p>탱크 농도 {number(Number(m.concentrationMin)*100,4)}–{number(Number(m.concentrationMax)*100,4)} wt% · 온도 {number(m.tankMinC)}–{number(m.tankMaxC)}°C<br/>재생 용량 부족 {number(m.capacityDeficitHours,6)} h · 농도 보호 정지 {number(m.concentrationProtectionHours,6)} h</p>
+    {Number(m.humidityUnmetHours)>0&&<p role="note">농도가 유지되어도 급기 습도 미충족이 남습니다. 전체 제습 목표를 달성한 설계로 해석하지 마세요.</p>}
+    <details><summary>월별 결과</summary><div className="study-table" tabIndex={0} role="region" aria-label="월별 열량 및 습도 미충족 표"><table><thead><tr><th scope="col">월</th><th scope="col">가열 MWh</th><th scope="col">냉각 MWh</th><th scope="col">습도 미충족 h</th></tr></thead><tbody>{c.monthly?.map(r=><tr key={r.month}><th scope="row">{r.month}월</th><td>{number(r.heatingKWh/1000)}</td><td>{number(r.coolingKWh/1000)}</td><td>{number(r.humidityUnmetHours,3)}</td></tr>)}</tbody></table></div></details>
+    <details><summary>내부 설계·유량 및 수치 검토</summary><p>설치 {number(m.installedModules,0)}대 · 최대 가동 {number(m.activeModulesPeak,0)}대<br/>최대 가동 중 전체 공기유량 {number(m.airOnPeakKgS,4)} kgDA/s<br/>최대 시간평균 공기유량 {number(m.airHourlyAveragePeakKgS,4)} kgDA/s<br/>연간 흡수 {number(m.absorbedKg)} kg · 재생 {number(m.regeneratedKg)} kg<br/>적분 시간간격 {number(m.actualStepS,4)} s</p><p>산정 대수는 추정 후보이며 최소 대수·설치 공간·팬·펌프·열원 타당성을 보장하지 않습니다.</p></details></>}
+  </article>;
+}
+
 function SystemOverview({onBack,onNext,reset}:{onBack:()=>void;onNext:()=>void;reset:()=>void}) {
   const schematicDetails = [
     {no:"01",label:"외기·기상",title:"ASHRAE Climate Zone 대표지역",body:"ASHRAE Standard 169-2021의 열·습윤 기후구분을 기준으로 대표도시를 구성했습니다. 국내 주요 도시는 별도로 유지하고, 해외 비교군은 0A부터 5A까지 중복되지 않게 선택했습니다."},
     {no:"02",label:"건물",title:"건물 용도·최소 외기도입량",body:"오피스·판매시설·주거·병원·공장·농업시설의 표준 용도와 규모를 지원합니다. DOE Prototype의 연면적·재실밀도·스케줄을 건물 기준으로 사용하고, ASHRAE 62.1의 기본 구조 Vbz = Rp×Pz + Ra×Az에 따라 인원 기준 외기량과 면적 기준 외기량을 합산해 LD 외조기가 처리할 최소 외기도입량을 산정합니다."},
-    {no:"03",label:"LD 외조기",title:"LD 제습·용액 재생",body:"제습부는 외기를 목표 급기 절대습도와 허용상한 이내로 처리합니다. 전체 외기량은 권장 장치 유량에 맞춰 병렬 분배하며, 제습 성능은 L/G와 제습부 입구 용액온도로 제어합니다. 재생부 입구 용액온도는 흡습으로 희석된 LiCl 용액을 목표 농도까지 회복하도록 제어합니다."},
+    {no:"03",label:"LD 외조기",title:"LD 제습·용액 재생",body:"제습부는 외기를 목표 급기 절대습도와 허용상한 이내로 처리합니다. 전체 외기량은 권장 장치 유량에 맞춰 병렬 분배하며, 제습 성능은 L/G와 제습부 입구 용액온도로 제어합니다. 재생부는 입력 용액온도와 모듈당 유량을 고정하고 가동 모듈 수·시간 비율을 조절하며 Dong 수치해석으로 재생열 요구량을 구합니다."},
     {no:"04",label:"집열기",title:"태양열 집열기 종류",body:"진공관형과 평판형 중 하나를 선택합니다. 각 형식의 효율곡선에 경사면 일사량·외기온도·작동온도를 적용해 시간별 유효 집열량을 계산하고, 목표 재생열 커버율을 만족하는 최소 면적을 탐색합니다."},
-    {no:"05",label:"TES",title:"TES·보조열원",body:"집열된 열을 TES에 충전하고 LD 재생 요구가 발생하면 방전합니다. 동일 시간대의 공급·수요를 우선 대응하며, 부족분은 보조열원, 저장 한계를 넘는 생산량은 미활용·잉여열로 구분합니다."}
+    {no:"05",label:"TES",title:"TES·보조열원",body:"초기 면적 산정에서는 월별로 이상적 무손실 TES를 가정합니다. 같은 달의 집열량을 재생열 수요에 배분하고, 부족분은 보조열원으로 공급합니다. 월간 이월은 없으며 실제 저장 용량과 충방전 성능은 별도 설계 대상입니다."}
   ];
   const [activeDetail,setActiveDetail] = useState<number|null>(null);
   const [portalReady,setPortalReady] = useState(false);
@@ -236,7 +317,7 @@ function SystemOverview({onBack,onNext,reset}:{onBack:()=>void;onNext:()=>void;r
       </div>
       {detail&&activeDetail!==0&&activeDetail!==1&&activeDetail!==2&&activeDetail!==3&&<aside className="scene-detail-panel" role="dialog" aria-modal="true" aria-label={`${detail.label} 상세 설명`}><button type="button" className="scene-detail-close" aria-label="상세 설명 닫기" onClick={()=>setActiveDetail(null)}>×</button><b>{detail.no}</b><div><span>{detail.label}</span><h3>{detail.title}</h3><p>{detail.body}</p></div></aside>}
     </div>
-    <div className="overview-grid"><article><span>USER INPUT</span><h3>사용자가 정하는 요구조건</h3><p>지역과 분석기간, 건물 용도·규모, 목표 급기 절대습도와 허용상한, 목표 재생열 커버율, TES 공급·환수온도</p></article><article><span>PROGRAM OUTPUT</span><h3>프로그램이 산정하는 설계값</h3><p>최소 외기도입량, LD 병렬 대수, 목표를 만족하는 L/G·용액온도 운전조건, 제습 미충족 지표, 재생열 요구량과 최소 집열기 면적</p></article></div><div className="storyboard"><span>USE SCENARIO</span><ol><li><b>1</b><p>LD 시스템 개발자가 적용 건물과 기후를 선택합니다.</p></li><li><b>2</b><p>프로그램이 외기부하와 LD 운전 가능 범위를 시간별로 계산합니다.</p></li><li><b>3</b><p>목표 커버율을 만족하는 최소 집열기 면적과 에너지 부족분을 비교합니다.</p></li><li><b>4</b><p>면적 증가에 따른 열 확보와 설치 부담 사이의 설계 판단자료로 활용합니다.</p></li></ol></div><p className="scope-note"><b>현재 설계 범위</b> DOAS 방식의 외기 제습부하와 태양열 재생 시스템을 대상으로 하는 초기 설계 가이드입니다. 경제성 최적화와 상세 TES 성층화 해석은 현재 범위에 포함하지 않습니다.</p><footer className="overview-actions"><button onClick={onBack}>← 인트로로</button><button onClick={onNext}>기상데이터 선택 시작 <i>→</i></button></footer></section>{portalReady&&activeDetail!==null&&activeDetail!==2&&createPortal(<button type="button" className="schematic-global-close" aria-label="스케메틱 상세 설명 닫기" onClick={()=>setActiveDetail(null)}>×</button>,document.body)}</main>;
+    <div className="overview-grid"><article><span>USER INPUT</span><h3>사용자가 정하는 요구조건</h3><p>지역·건물·LD 조건과 재생 공급 용액 온도, 집열기 종류, 목표 재생열 커버율, TES 공급·환수 온도를 설정합니다. 변경 LD 조건은 별도 연간 계산이 필요합니다.</p></article><article><span>PROGRAM OUTPUT</span><h3>프로그램 산정 결과</h3><p>목표 커버율에 필요한 집열기 면적, 월별 재생열 요구량·태양열 공급량·보조열량을 산정합니다. 농도·급기 습도·제습 및 재생 유효도도 함께 확인합니다.</p></article></div><div className="storyboard"><span>USE SCENARIO</span><ol><li><b>1</b><p>적용 지역과 표준 건물·규모를 선택합니다.</p></li><li><b>2</b><p>재생 공급 용액 온도를 입력합니다.</p></li><li><b>3</b><p>집열기·목표 커버율·TES 조건과 이상적 가정을 확인합니다.</p></li><li><b>4</b><p>산정된 집열기 면적과 월별 커버율·LD 성능을 비교합니다.</p></li></ol></div><p className="scope-note"><b>초기 산정 범위</b> Park 제습–Dong 재생–공통 수용액탱크에서 구한 재생열을 기존 태양열·이상적 월간 TES 계산에 연결합니다. 집열기 면적을 초기 추정하며 실제 TES 용량·열원 성능·경제성은 별도 검토가 필요합니다.</p><footer className="overview-actions"><button onClick={onBack}>← 인트로로</button><button onClick={onNext}>기상데이터 선택 시작 <i>→</i></button></footer></section>{portalReady&&activeDetail!==null&&activeDetail!==2&&createPortal(<button type="button" className="schematic-global-close" aria-label="스케메틱 상세 설명 닫기" onClick={()=>setActiveDetail(null)}>×</button>,document.body)}</main>;
 }
 
 function ProgressDial({progress,mode,onCalculate,calculateEnabled=true,onNext,onPrev,buildingUse,buildingSize,ldError=false}:{progress:number;mode:string;onCalculate?:()=>void;calculateEnabled?:boolean;onNext?:()=>void;onPrev?:()=>void;buildingUse?:string;buildingSize?:string;ldError?:boolean}) {
@@ -249,7 +330,7 @@ function ProgressDial({progress,mode,onCalculate,calculateEnabled=true,onNext,on
     {onPrev&&<button type="button" className="dial-sector-nav dial-sector-prev" onClick={onPrev} aria-label="이전 단계로 이동"><span><i>←</i> 이전 단계</span></button>}
     {onNext&&<button type="button" className="dial-sector-nav dial-sector-next" onClick={onNext} aria-label="다음 단계로 이동"><span>다음 단계 <i>→</i></span></button>}
     <div className="dial-core">{Array.from({length:20}).map((_,i)=><span className="pulse-dot" key={i}/>)}
-      {mode === "ready" ? <button className="calculate-button" disabled={!calculateEnabled} onClick={onCalculate}><b>{calculateEnabled?"계산 시작":"커버율 입력"}</b><small>{calculateEnabled?"RUN CALCULATION":"ENTER TARGET SHARE"}</small></button> : mode === "calculating" ? <div className="wait-status"><b>CALCULATING</b><small>지역별 계산 진행 중</small><em>모든 지역 완료까지 기다려 주세요</em></div> : ldError?<div className="dial-status stage-icon ld-error-icon"><b>!</b><small>RANGE ERROR</small></div>:<div className={`dial-status stage-icon stage-icon-${progress}${progress===2?` building-symbol size-${buildingSize||"none"}`:""}`}><b>{progress===2?(buildingIcons[buildingUse||""]||"?"):stageIcons[progress]}</b><small>{progress===2?(buildingLabels[buildingUse||""]||"SELECT BUILDING"):progress ? steps[progress-1].label : "START"}</small></div>}
+      {mode === "ready" ? <button className="calculate-button" disabled={!calculateEnabled} onClick={onCalculate}><b>{calculateEnabled?"면적 산정":"조건 확인"}</b><small>{calculateEnabled?"CALCULATE COLLECTOR AREA":"CHECK INPUT & ASSUMPTIONS"}</small></button> : mode === "calculating" ? <div className="wait-status"><b>CALCULATING</b><small>지역별 계산 진행 중</small><em>모든 지역 완료까지 기다려 주세요</em></div> : ldError?<div className="dial-status stage-icon ld-error-icon"><b>!</b><small>RANGE ERROR</small></div>:<div className={`dial-status stage-icon stage-icon-${progress}${progress===2?` building-symbol size-${buildingSize||"none"}`:""}`}><b>{progress===2?(buildingIcons[buildingUse||""]||"?"):stageIcons[progress]}</b><small>{progress===2?(buildingLabels[buildingUse||""]||"SELECT BUILDING"):progress ? steps[progress-1].label : "START"}</small></div>}
     </div>
     <span className={`dial-label label-a${progress===1?" active":""}`}>WEATHER</span><span className={`dial-label label-building${progress===2?" active":""}`}>BUILDING</span><span className={`dial-label label-b${progress===3?" active":""}`}>LD CONTROL</span><span className={`dial-label label-c${progress===4?" active":""}`}>SOLAR / TES</span>
   </div>;
@@ -276,18 +357,58 @@ function StepFields({step,design,update,weatherFile,onWeatherFile}:{step:number;
     return <div className="field-stack"><label>건물 입력 방식<select value={design.buildingInputMode} onChange={e=>update("buildingInputMode",e.target.value as Design["buildingInputMode"])}><option value="template">표준 건물 모델</option><option value="custom">사용자 건물 정보 입력</option></select></label>{design.buildingInputMode==="template"&&<><div className="field-grid"><label>건물 용도<select value={design.buildingUse} onChange={e=>setUse(e.target.value)}><option value="" disabled>용도를 선택하세요</option><option value="office">오피스</option><option value="mall">쇼핑몰</option><option value="residential">주택</option><option value="hospital">병원</option><option value="factory">공장·산업시설</option><option value="agriculture">농업시설</option></select></label><label>규모<select value={design.buildingSize} onChange={e=>setSize(e.target.value)}><option value="" disabled>규모를 선택하세요</option><option value="small">소형</option><option value="medium">중형</option><option value="large">대형</option></select></label></div><label>주차장·옥외공간 집열기 활용<select value={design.mallParking} onChange={e=>update("mallParking",e.target.value as Design["mallParking"])}><option value="no">활용 안 함</option><option value="yes">활용함</option></select></label>{design.buildingUse&&design.buildingSize&&<div className="building-values">{baseValueFields}{design.mallParking==="yes"&&parkingValueFields}</div>}</>}{design.buildingInputMode==="custom"&&<div className="building-values">{baseValueFields}{parkingValueFields}</div>}</div>;
   }
   if(step===2) {
-    const selectMode=(mode:Design["ldDesignMode"])=>{update("ldDesignMode",mode);if(mode==="auto"){update("lgMode","auto");update("absTempMode","auto");update("regenMode","auto");update("regenLgRatio",1.2);}};
-    return <div className="ld-fields"><section className="ld-requirements"><b>USER REQUIREMENTS</b><h3>목표 제습조건</h3><div className="field-grid"><NumberField label="목표 급기 절대습도" unit="g/kgDA" value={design.targetAbsHumidity} step={.1} onChange={v=>update("targetAbsHumidity",v)}/><NumberField label="허용상한 여유" unit="g/kgDA" value={design.targetHumidityTolerance} step={.1} onChange={v=>update("targetHumidityTolerance",v)}/></div></section><div className="ld-design-mode"><button type="button" className={design.ldDesignMode==="auto"?"selected":""} onClick={()=>selectMode("auto")}><b>PROGRAM SIZING</b><strong>운전조건 자동 산정</strong><small>실험식 범위에서 목표 습도를 만족하는 L/G와 용액온도를 계산합니다.</small></button><button type="button" className={design.ldDesignMode==="manual"?"selected":""} onClick={()=>selectMode("manual")}><b>USER DEFINED</b><strong>사용자 운전조건 적용</strong><small>사용자가 지정한 조건을 고정하거나 선택 변수만 자동 조정합니다.</small></button></div>{design.ldDesignMode==="auto"?<div className="ld-auto-scope"><span>AUTO DESIGN RANGE</span>
-<h4>제습부 · 프로그램 적용범위</h4><div className="ld-range-grid"><p><b>공통 탱크 LiCl</b>36.4–39.0 wt%</p><p><b>제습 L/G</b>1.0–3.0</p><p><b>제습 용액온도</b>20.0–31.4 °C</p></div>
-<h4>재생부 · 상관식 실험범위</h4><div className="ld-range-grid"><p><b>공기유량 / 모듈</b>0.24–0.40 kg/s</p><p><b>용액유량 / 모듈</b>0.26–0.48 kg/s</p><p><b>입구 용액온도</b>48.5–59.4 °C</p><p><b>입구 LiCl 농도</b>23.7–40.7 wt%</p><p><b>입구 외기온도</b>30.3–36.6 °C</p><p><b>입구 절대습도</b>10.5–22.0 g/kgDA</p></div>
-<small>공통 탱크 농도는 제습부 범위에 맞춰 더 좁게 제한합니다. 외기조건이 실험범위를 벗어나는 시간은 범위 내 검증으로 간주할 수 없습니다.</small>
-<p className="ld-auto-budget"><b>자동 설계 가정</b>재생 L/G 1.2 고정 · <strong>필요 재생 용량 자동 산정</strong><br/>제습 풍량 대비 임의의 배수 제한 없이 모듈 수를 산정합니다. 운전 중에는 산정된 설비 용량 안에서만 변풍량 제어합니다.</p>
-<small>L/G = 용액 질량유량 / 공기 질량유량. 재생 변풍량 제어는 제습 설계 풍량 1배부터 산정된 최대 풍량까지(가동 중) 고정 L/G로 팬·용액 펌프를 연동합니다. 모듈별 유량 교집합을 지키며 저부하는 가동시간으로 조절합니다. 재생 대수는 목표 농도에서의 수분 배출 요구량으로 산정됩니다.</small></div>:<><div className="field-grid"><NumberField label="LiCl 초기 농도" unit="%" value={design.solutionConcentration} step={.1} min={36.4} max={39} onChange={v=>update("solutionConcentration",v)}/><NumberField label="초기 L/G" unit="-" value={design.lgRatio} step={.1} min={1} max={3} onChange={v=>update("lgRatio",v)}/><NumberField label="제습부 용액온도" unit="°C" value={design.absSolutionTemp} step={.1} min={20} max={31.4} onChange={v=>update("absSolutionTemp",v)}/><NumberField label="재생기 용액온도" unit="°C" value={design.regenTemp} step={.1} min={48.5} max={59.4} onChange={v=>update("regenTemp",v)}/></div><div className="ld-mode-grid"><label>L/G 제어<select value={design.lgMode} onChange={e=>update("lgMode",e.target.value as Design["lgMode"])}><option value="auto">자동조정</option><option value="fixed">입력값 고정</option></select></label><label>제습부 온도 제어<select value={design.absTempMode} onChange={e=>update("absTempMode",e.target.value as Design["absTempMode"])}><option value="auto">자동조정</option><option value="fixed">입력값 고정</option></select></label><label>재생기 온도 제어<select value={design.regenMode} onChange={e=>update("regenMode",e.target.value as Design["regenMode"])}><option value="auto">자동조정</option><option value="fixed">입력값 고정</option></select></label></div><p className="ld-guidance"><b>제어 순서</b> L/G → 제습부 용액온도 → 재생기 용액온도. 고정으로 선택한 변수는 반복계산 중 변경하지 않습니다.</p></>}{design.ldDesignMode==="manual"&&<section style={{marginTop:20,paddingTop:16,borderTop:"1px solid #48534d"}}><h3>재생부 독립 용량 산정</h3><div className="field-grid"><NumberField label="재생부 고정 L/G" unit="kg/kg" value={design.regenLgRatio} step={.05} min={.65} max={2} onChange={v=>update("regenLgRatio",v)}/></div><p style={{fontSize:14,lineHeight:1.7,color:"#c6d1ca"}}>목표 농도에서 필요한 수분 배출량으로 재생 대수를 산정합니다. 고정 L/G를 유지하며 재생 팬과 용액 펌프 유량을 함께 조절합니다. 제습부 풍량은 건물 필요 도입량으로 유지합니다. 모듈당 공기 0.24–0.40 kg/s, 용액 0.26–0.48 kg/s의 교집합 안에서만 운전합니다.</p><p style={{fontSize:13,lineHeight:1.6,color:"#c6d1ca"}}>가동 중 재생 풍량은 제습 설계 풍량 1배부터 부하로 산정된 설비의 최대 풍량까지 변풍량으로 조절합니다. 저부하는 최소 풍량 이하로 낮추지 않고 가동시간을 조절하므로 시간평균 유량은 1배보다 작을 수 있습니다. 1배 하한은 설계 가정이며 모듈별 실험식 범위는 유지합니다. 설치 대수는 설계 시 확정하며 운전 중 추가되지 않습니다. 재생 불가 외기조건이나 용량 부족은 별도로 표시합니다. 팬 300 Pa·효율 60%, 덕트 5 m/s를 가정한 규모 추정치를 결과에 제공합니다(실제 기기 선정 아님).</p></section>}</div>;
+    const selectMode=(mode:Design["ldDesignMode"])=>{
+      update("ldDesignMode",mode);
+      if(mode==="auto"){update("lgMode","auto");update("absTempMode","auto");update("regenMode","fixed");update("regenLgRatio",1);}
+    };
+    return <div className="ld-fields">
+      <section className="ld-requirements"><b>USER REQUIREMENTS</b><h3>목표 제습조건</h3>
+        <div className="field-grid"><NumberField label="목표 급기 절대습도" unit="g/kgDA" value={design.targetAbsHumidity} step={.1} onChange={v=>update("targetAbsHumidity",v)}/><NumberField label="허용상한 여유" unit="g/kgDA" value={design.targetHumidityTolerance} step={.1} onChange={v=>update("targetHumidityTolerance",v)}/></div>
+      </section>
+      <section className="ld-requirements"><h3>재생 공급 용액 온도</h3>
+        <label>재생 온도 선택 방식<select value={design.regenTemperatureMode} aria-describedby="regen-mode-help" onChange={e=>update('regenTemperatureMode',e.target.value as Design['regenTemperatureMode'])}><option value="regional-auto">지역별 자동 선택 · 최소 집열기 면적</option><option value="manual">직접 온도 설정</option></select></label>
+        <p id="regen-mode-help">{design.regenTemperatureMode==='regional-auto'?'60·65·70°C와 TES 공급 65·70·75°C를 각각 비교합니다. 지역별로 목표 커버율을 만족하는 후보 중 집열기 면적이 가장 작은 온도를 선택합니다.':'입력한 재생 온도보다 TES 공급 온도를 5°C 높게 자동 설정합니다.'}</p>
+        {design.regenTemperatureMode==='manual'&&<><label htmlFor="regen-study-temp">공급 용액 온도 (°C)</label><span className="number-wrap"><input id="regen-study-temp" type="number" min="50" max="70" step="any" required placeholder="50–70" value={design.regenTemp} aria-describedby="regen-study-help" aria-invalid={design.regenTemp!==""&&(design.regenTemp<50||design.regenTemp>70)} onChange={e=>update("regenTemp",e.target.value===""?"":Number(e.target.value))}/><i>°C</i></span><p id="regen-study-help">60·65·70°C는 사전 계산 대상입니다. 그 외 온도는 별도 연간 계산이 필요하며 보간하지 않습니다. 입력 온도는 연중 고정합니다.</p><div className="study-temperature-buttons">{[60,65,70].map(t=><button type="button" key={t} aria-pressed={design.regenTemp===t} onClick={()=>update("regenTemp",t)}>{t}°C</button>)}</div></>}
+      </section>
+      <div className="ld-design-mode">
+        <button type="button" className={design.ldDesignMode==="auto"?"selected":""} onClick={()=>selectMode("auto")}><b>OPERATING CONTROL</b><strong>운전조건 자동 조정</strong><small>제습은 Park 실험식, 재생은 Dong 교차류 수치해석을 사용합니다.</small></button>
+        <button type="button" className={design.ldDesignMode==="manual"?"selected":""} onClick={()=>selectMode("manual")}><b>USER DEFINED</b><strong>사용자 운전조건 적용</strong><small>지정한 조건을 고정하거나 선택 변수만 조정합니다.</small></button>
+      </div>
+      <div className="ld-auto-scope">
+        <h4>제습부 · 유지한 Park 제어 조건</h4>
+        <div className="ld-range-grid"><p><b>목표 탱크 LiCl</b>36.4 초과–39.0 wt%</p><p><b>제습 L/G</b>1.0–3.0</p><p><b>제습 용액온도</b>20.0–31.4 °C</p></div>
+        <h4>재생부 · Dong 고정 유량 연구 조건</h4>
+        <div className="ld-range-grid"><p><b>공기유량 / 모듈</b>0.05016375 kgDA/s</p><p><b>용액유량 / 모듈</b>0.05016375 kg/s</p><p><b>액기비 / 격자</b>1.0 / 30×30</p></div>
+        <p>Dong 충전재 크기 0.7×0.35×0.35 m · 명목 유효 접촉면적 27.86875 m²/모듈. 공통 완전혼합 탱크와 이상적 가열·냉각을 가정합니다.</p>
+        <p>추정 NTU 0.155187을 유지합니다. 모듈당 유량·입력 공급온도는 고정하고 가동 대수·가동 시간 비율을 조절합니다. 실측 성능이나 에너지 최적제어는 아닙니다.</p>
+        <small>가동률은 시간 비율입니다. 순간 풍량이나 팬 속도가 아니며, 시간평균 유량에는 정지시간이 포함됩니다.</small>
+      </div>
+      {design.ldDesignMode==="manual"&&<>
+        <div className="field-grid">
+          <NumberField label="LiCl 초기 농도" unit="%" value={design.solutionConcentration} step={.1} min={36.5} max={39} onChange={v=>update("solutionConcentration",v)}/>
+          <NumberField label="초기 L/G" unit="-" value={design.lgRatio} step={.1} min={1} max={3} onChange={v=>update("lgRatio",v)}/>
+          <NumberField label="제습부 용액온도" unit="°C" value={design.absSolutionTemp} step={.1} min={20} max={31.4} onChange={v=>update("absSolutionTemp",v)}/>
+        </div>
+        <div className="ld-mode-grid">
+          <label>L/G 제어<select value={design.lgMode} onChange={e=>update("lgMode",e.target.value as Design["lgMode"])}><option value="auto">자동조정</option><option value="fixed">입력값 고정</option></select></label>
+          <label>제습부 온도 제어<select value={design.absTempMode} onChange={e=>update("absTempMode",e.target.value as Design["absTempMode"])}><option value="auto">자동조정</option><option value="fixed">입력값 고정</option></select></label>
+        </div>
+      </>}
+    </div>;
   }
-  return <div className="field-grid"><label>집열기 종류<select value={design.collectorType} onChange={e=>update("collectorType",e.target.value)}><option value="evacuated">진공관형</option><option value="flat">평판형</option></select></label><label>목표 재생열 커버율<span className="number-wrap"><input type="number" min="1" max="100" step="1" placeholder="1–100" value={design.targetSolarShare} onChange={e=>update("targetSolarShare",e.target.value===""?"":Number(e.target.value))}/><i>%</i></span></label><NumberField label="TES 공급온도" unit="°C" value={design.tesSupplyTemp} step={1} onChange={v=>update("tesSupplyTemp",v)}/><NumberField label="TES 환수온도" unit="°C" value={design.tesReturnTemp} step={1} onChange={v=>update("tesReturnTemp",v)}/></div>;
+  return <section className="ld-requirements study-confirm"><h3>집열기 · 목표 커버율 · TES</h3>
+    <div className="field-grid"><label>집열기 종류<select value={design.collectorType} onChange={e=>update('collectorType',e.target.value)}><option value="evacuated">진공관형</option><option value="flat">평판형</option></select></label>
+      <label>목표 재생열 커버율<span className="number-wrap"><input aria-label="목표 재생열 커버율 (%)" type="number" min={1} max={100} step={1} placeholder="1–100" value={design.targetSolarShare} onChange={e=>update('targetSolarShare',e.target.value===''?'':Number(e.target.value))}/><span>%</span></span></label>
+      <label>TES 공급 온도<span className="number-wrap"><input aria-describedby="tes-temperature-help" readOnly value={design.regenTemperatureMode==='regional-auto'?'지역별 65 · 70 · 75':design.regenTemp===''?'':Number(design.regenTemp)+5}/><span>°C</span></span></label>
+      <NumberField label="TES 환수 온도" unit="°C" value={design.tesReturnTemp} step={1} onChange={v=>update('tesReturnTemp',v)}/>
+    </div>
+    <p id="tes-temperature-help">{design.regenTemperatureMode==='regional-auto'?'지역마다 재생 60·65·70°C / TES 65·70·75°C 조합을 비교합니다.':'재생 공급 용액 '+design.regenTemp+'°C / TES 공급 '+(Number(design.regenTemp)+5)+'°C를 적용합니다.'} 부하가 있는 모든 달의 커버율이 목표 이상이 되는 집열기 면적을 탐색합니다.</p>
+    <p>TES는 같은 달 안에서 손실·용량·충방전 제한 없이 열을 이용하며 월간 이월은 없습니다. 실제 TES 크기와 시간별 열 자립을 확정하는 계산은 아닙니다. 집열기 작동온도는 공급·환수 온도의 평균값입니다.</p>
+    {design.regenTemperatureMode==='regional-auto'&&design.tesReturnTemp>=65&&<p role="alert">세 온도를 모두 비교하려면 TES 환수 온도를 65°C 미만으로 입력하세요.</p>}
+  </section>;
 }
 
-function ResultOverview({summary,design,onReset}:{summary:CalculationSummary;design:Design;onReset:()=>void}) {
+function ResultOverview({summary,design,onReset,onCompare}:{summary:CalculationSummary;design:Design;onReset:()=>void;onCompare?:()=>void}) {
   const [showOptions,setShowOptions]=useState(false);
   const [selectedDetail,setSelectedDetail]=useState<""|"dehum"|"unmet"|"area">("");
   const [heatmapRegionKey,setHeatmapRegionKey]=useState(summary.primaryKey);
@@ -295,6 +416,7 @@ function ResultOverview({summary,design,onReset}:{summary:CalculationSummary;des
   const [summaryRegionKey,setSummaryRegionKey]=useState(summary.primaryKey);
   const [heatmapMode,setHeatmapMode]=useState<"abs"|"reg">("abs");
   const primary=summary.regions.find(item=>item.key===summaryRegionKey)||summary.regions[0];
+  const temperature=primary.temperatureSelection;
   const heatmapRegion=summary.regions.find(item=>item.key===heatmapRegionKey)||primary;
   const weatherRegion=summary.regions.find(item=>item.key===weatherRegionKey)||primary;
   const n=(value:unknown)=>Number(value)||0; const best=primary.best;
@@ -307,17 +429,35 @@ function ResultOverview({summary,design,onReset}:{summary:CalculationSummary;des
   const heatmapHours=heatmapMode==="reg"||design.operationHours===24?Array.from({length:24},(_,hour)=>hour):Array.from({length:Math.min(design.operationHours,15)},(_,index)=>9+index);
   const heatmapColumns=`42px repeat(${heatmapHours.length},minmax(15px,1fr))`;
   return <main className="result-screen">
-    <header className="result-nav"><button onClick={onReset}>SALDDP<span>°</span></button><div><strong>CALCULATION COMPLETE</strong><small>{summary.regions.length}개 지역 분석 완료{summary.failedCount?` · ${summary.failedCount}개 실패`:""}</small></div></header>
+    <header className="result-nav"><button onClick={onReset}>SALDDP<span>°</span></button>{onCompare&&<button onClick={onCompare}>태양열 조건 변경</button>}<div><strong>CALCULATION COMPLETE</strong><small>{summary.regions.length}개 지역 분석 완료{summary.failedCount?` · ${summary.failedCount}개 미산정`:""}</small></div></header>
     <section className="result-heading"><div><p>DESIGN OUTPUT · 건축면적 {design.buildingArea.toLocaleString()} m² · {primary.label}</p><div className="result-title-row"><h1>설계 결과 <em>요약</em></h1>{summary.regions.length>1&&<label className="summary-region-select"><span>요약 지역</span><select value={summaryRegionKey} onChange={e=>{const key=e.target.value;setSummaryRegionKey(key);setWeatherRegionKey(key);setHeatmapRegionKey(key);setSelectedHeatmapMonth(null)}}>{summary.regions.map(region=><option key={region.key} value={region.key}>{region.label}</option>)}</select></label>}</div></div><p>핵심 성능과 월별 에너지 흐름을 요약했습니다. 아래 결과 항목을 선택하면 이 화면 안에서 상세 그래프와 시간별 데이터를 이어서 확인할 수 있습니다.</p></section>
+    {summary.failures&&summary.failures.length>0&&<section className="ld-output-strip" role="status"><h2>결과를 제시하지 못한 지역</h2><ul>{summary.failures.map(row=><li key={row.key}><b>{row.label}</b> — {row.reason}</li>)}</ul></section>}
+    {temperature&&<section className="ld-output-strip temperature-selection"><header><span>REGIONAL TEMPERATURE</span><h2>{primary.label} · {temperature.mode==='regional-min-area'?'최소 집열기 면적 기준 선택':'직접 온도 설정'}</h2></header>
+      <p><b>재생 공급 용액 {temperature.selectedRegenTemp}°C · TES 공급 {temperature.selectedTesSupplyTemp}°C</b></p>
+      {temperature.candidates.length>0&&<details><summary>60·65·70°C 후보 비교</summary><div className="study-table" role="region" aria-label={`${primary.label} 재생 온도별 집열기 면적 비교`} tabIndex={0}><table><thead><tr><th scope="col">재생 / TES</th><th scope="col">집열기 면적 (m²)</th><th scope="col">월 최저 커버율</th><th scope="col">급기 미충족 (h)</th><th scope="col">판정</th></tr></thead><tbody>{temperature.candidates.map(row=><tr key={row.regenTemp}><th scope="row">{row.regenTemp} / {row.tesSupplyTemp}°C</th><td>{row.collectorArea===undefined?'—':row.collectorArea.toLocaleString('ko-KR',{maximumFractionDigits:1})}</td><td>{row.monthlyMinimumCoverage===undefined?'—':(row.monthlyMinimumCoverage*100).toFixed(1)+'%'}</td><td>{row.humidityUnmetHours===undefined?'—':row.humidityUnmetHours}</td><td>{row.regenTemp===temperature.selectedRegenTemp?'선택':row.status==='eligible'?'비교 후보':row.reason||'커버율 미충족'}</td></tr>)}</tbody></table></div><p>동일 면적이면 낮은 온도를 선택합니다. 면적 산정 단위는 0.1 m²이며, 급기 습도 미충족과 실제 열교환기·TES 성능은 별도 확인 대상입니다.</p></details>}
+    </section>}
     <section className="metric-grid">
       <article><span>REQUIRED AREA</span><b>{n(best.collectorArea).toLocaleString(undefined,{maximumFractionDigits:1})}</b><small>m² · 최소 집열기 면적</small></article>
       <article><span>COLLECTOR / BUILDING</span><b>{design.buildingArea>0?(n(best.collectorArea)/design.buildingArea*100).toFixed(1):"—"}</b><small>% · 입력 건축면적 대비 집열기 면적<br/>{design.buildingArea.toLocaleString()} m² 기준 · 옥상 점유율 아님</small></article>
       <article><span>MIN. COVERAGE</span><b>{coverage.toFixed(1)}</b><small>% · 월별 최저 커버율</small></article>
-      <article><span>DEHUMIDIFICATION</span><b>{dehum.toFixed(1)}</b><small>% · 목표 제습 달성률</small></article>
-      <article><span>UNMET HOURS</span><b>{n(best.unmetHours).toLocaleString()}</b><small>h · 허용상한 초과시간</small></article>
+      <article><span>DEHUMIDIFICATION</span><b>{dehum.toFixed(1)}</b><small>% · 기간 총제습량 / 목표량<br/>시간별 미충족은 별도 판정</small></article>
+      <article><span>UNMET HOURS</span><b>{n(best.unmetHours).toLocaleString()}</b><small>h · 시간평균 급기의 허용상한 초과</small></article>
       <article><span>AVERAGE EXCESS</span><b>{averageExcess.toFixed(2)}</b><small>g/kgDA · 미충족 시간 평균 초과</small></article>
     </section>
-    <section className="ld-output-strip"><header><span>CALCULATED LD OPERATING CONDITIONS</span><h2>산정된 LD 운전조건과 장치 용량</h2></header><div><article><small>LiCl 초기 농도</small><b>{n(best.solutionConcentration).toFixed(1)}%</b></article><article><small>평균 L/G</small><b>{n(best.lgRatioMean||best.lgRatio).toFixed(2)}</b></article><article><small>평균 제습부 용액온도</small><b>{n(best.absorberSolutionTempMean||best.absSolutionTemp).toFixed(1)} °C</b></article><article><small>평균 재생부 용액온도</small><b>{n(best.regeneratorSolutionTempMean||best.regenTemp).toFixed(1)} °C</b></article><article><small>병렬 모듈</small><b>{n(best.absorberModules).toFixed(0)} / {n(best.regeneratorModules).toFixed(0)}대</b></article></div><p>앞 숫자는 제습부, 뒤 숫자는 재생부입니다. 제습부는 건물 외기량, 재생부는 목표 농도에서의 수분 배출 부하로 독립 산정합니다. 운전 중에는 설치 대수를 초과하지 않습니다.</p>{best.regenSizingMode==="load"&&<div style={{marginTop:16}}><article><small>재생 설계 외기량</small><b>{Math.round(n(best.regenDesignAirM3h)).toLocaleString()} m³/h</b><small>제습 대비 {n(best.regenDesignAirRatio).toFixed(2)}배</small></article><article><small>재생 고정 L/G · 필요 / 설치 대수</small><b>{n(best.regenFixedLg).toFixed(2)} · {n(best.regenDesignRequiredModules)} / {n(best.regeneratorModules)}대</b><small>{best.regenDesignLimited?"재생 불가 외기조건: 부족 확인 필요":"목표 농도 기준 수분부하로 산정"}</small></article><article><small>재생 최대 용액 유량</small><b>{n(best.regenDesignDesignSolutionKgS).toFixed(2)} kg/s</b><small>가동 중 외기량 × 고정 L/G</small></article><article><small>덕트 단면 추정 · 5 m/s 가정</small><b>{n(best.regenDesignDuctAreaM2).toFixed(2)} m²</b></article><article><small>팬동력 추정 · 300 Pa / η 60%</small><b>{n(best.regenDesignFanKW).toFixed(2)} kW</b><small>펌프·모터·압력손실 상세 검토 별도</small></article></div>}</section>
+    <section className="ld-output-strip">
+      <header><span>DONG NUMERICAL · ESTIMATED SCENARIO</span><h2>설치 용량과 실제 가동 조건</h2></header>
+      <p>추정 전달 입력을 사용한 계산입니다. 장치 실측 검증이나 확정 설계값이 아닙니다. 열 커버율 100%도 습도·농도 유지 성공을 보장하지 않습니다.</p>
+      <div>
+        <article><small>제습 / 재생 설치 대수</small><b>{n(best.absorberModules)} / {n(best.regeneratorModules)}대</b><small>재생 설치 대수는 연간 고정</small></article>
+        <article><small>재생 가동 대수 최댓값</small><b>{n(primary.regeneratorModel?.activeModulesPeak)}대</b><small>순간 가동 대수 · 시간평균과 구분</small></article>
+        <article><small>전체 공기유량 · 가동 중 최대</small><b>{n(primary.regeneratorModel?.airOnPeakKgS).toFixed(2)} kgDA/s</b><small>시간평균 최대 {n(primary.regeneratorModel?.airHourlyMeanPeakKgS).toFixed(2)} kgDA/s</small></article>
+        <article><small>전체 용액유량 · 가동 중 최대</small><b>{n(primary.regeneratorModel?.solutionOnPeakKgS).toFixed(2)} kg/s</b><small>시간평균 최대 {n(primary.regeneratorModel?.solutionHourlyMeanPeakKgS).toFixed(2)} kg/s</small></article>
+        <article><small>재생 용량 부족</small><b>{n(primary.regeneratorModel?.capacityDeficitHours).toFixed(2)} h</b><small>요구 재생률을 감당하지 못한 시간</small></article>
+        <article><small>농도 보호에 의한 제습 정지</small><b>{n(primary.regeneratorModel?.protectionHours).toFixed(2)} h</b><small>농도 유지 성공과 별도 판정</small></article>
+      </div>
+      <p>모듈당 공기·용액 유량 각각 0.05016375 kg/s · 추정 NTU 0.155187 · 재생 L/G 1.0 · 공급 용액 {temperature?.selectedRegenTemp??design.regenTemp}°C 고정. 가동 대수와 가동 시간 비율을 조절합니다.</p>
+      <details><summary>계산 가정과 경고 확인</summary><ul>{primary.warnings?.map((message,i)=><li key={i}>{message}</li>)}</ul></details>
+    </section>
     <section className="result-dashboard">
       <GeographicAnalysis buildingArea={design.buildingArea} regions={summary.regions} selectedKey={primary.key} onSelect={key=>{setSummaryRegionKey(key);setWeatherRegionKey(key);setHeatmapRegionKey(key);setSelectedHeatmapMonth(null)}}/>
       <WeatherChart region={weatherRegion} regions={summary.regions} selectedKey={weatherRegionKey} onSelect={setWeatherRegionKey}/>
@@ -435,7 +575,7 @@ function ConcentrationChart({monthly,drilldown,region}:{monthly:Array<Record<str
   const periodMean=rows.reduce((sum,item)=>sum+item.mean,0)/rows.length;
   const levelLabel=selectedMonth===null?"연간":selectedDay===null?`${selectedMonth}월`:`${selectedMonth}월 ${selectedDay}일`;
   const selectPoint=(key:number)=>{if(selectedMonth===null&&drilldown.some(item=>item.month===key)){setSelectedMonth(key);setSelectedDay(null)}else if(selectedMonth!==null&&selectedDay===null){setSelectedDay(key)}};
-  return <article className="chart-card concentration-card"><header><div><span>LD SOLUTION STATE · {region.split(" · ")[0]}</span><h2>{title}</h2><small>{description}</small></div><nav className="concentration-breadcrumb" aria-label="농도 그래프 상세 단계"><button className={selectedMonth===null?"selected":""} onClick={()=>{setSelectedMonth(null);setSelectedDay(null)}}>연간</button>{selectedMonth!==null&&<><i>›</i><button className={selectedDay===null?"selected":""} onClick={()=>setSelectedDay(null)}>{selectedMonth}월</button></>}{selectedDay!==null&&<><i>›</i><button className="selected">{selectedDay}일</button></>}</nav></header><div className="concentration-kpis"><div><small>표시 기간</small><b>{levelLabel}</b></div><div className="primary"><small>평균 농도</small><b>{periodMean.toFixed(2)} <i>wt%</i></b></div><div><small>관측 범위</small><b>{rawMin.toFixed(2)}–{rawMax.toFixed(2)} <i>wt%</i></b></div><div><small>실험식 적용범위</small><b>36.4–39.0 <i>wt%</i></b></div></div><div className="concentration-chart-shell"><div className="concentration-chart-meta"><div className="concentration-legend"><span className="mean"/>평균 농도 <span className="range"/>최소–최대 <span className="valid"/>실험식 적용범위</div><small>포인트를 눌러 월 → 일 → 시간 순으로 확인</small></div><div className="concentration-axis-unit">LiCl 농도 · wt%</div><div className="concentration-layout"><div className="concentration-y-axis">{ticks.map(value=><span key={value} style={{top:`${y(value)}%`}}>{value.toFixed(1)}</span>)}</div><div className="concentration-plot" style={{minWidth:plotWidth}}><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label={`${region} ${title}`}><defs><linearGradient id="concentrationArea" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#4ee7f0" stopOpacity=".24"/><stop offset="100%" stopColor="#4ee7f0" stopOpacity="0"/></linearGradient></defs>{ticks.map(value=><line key={value} x1="0" x2="100" y1={y(value)} y2={y(value)} className="concentration-grid"/>)}<rect x="0" y={y(39)} width="100" height={Math.max(0,y(36.4)-y(39))} className="concentration-valid-zone"/><polygon points={areaPoints} className="concentration-area"/><polygon points={bandPoints} className="concentration-band"/><polyline points={meanPoints} className="concentration-line"/>{rows.map((item,index)=><circle tabIndex={selectedDay===null?0:undefined} role={selectedDay===null?"button":undefined} onClick={()=>selectPoint(item.key)} onKeyDown={event=>{if(event.key==="Enter"||event.key===" ")selectPoint(item.key)}} key={item.key} cx={x(index)} cy={y(item.mean)} r="1.55" className={`concentration-dot${selectedDay===null?" clickable":""}`}><title>{item.label} · 평균 {item.mean.toFixed(2)} wt% · 범위 {item.min.toFixed(2)}–{item.max.toFixed(2)} wt%</title></circle>)}</svg><div className={`concentration-x-axis axis-${selectedMonth===null?"months":selectedDay===null?"days":"hours"}`} style={{gridTemplateColumns:`repeat(${rows.length},minmax(32px,1fr))`}}>{rows.map(item=><button disabled={selectedDay!==null} onClick={()=>selectPoint(item.key)} key={item.key}><i/>{item.label}</button>)}</div><div className="concentration-x-title">{selectedMonth===null?"월":selectedDay===null?"일 (날짜)":"시각 (24시간)"}</div></div></div></div></article>;
+  return <article className="chart-card concentration-card"><header><div><span>LD SOLUTION STATE · {region.split(" · ")[0]}</span><h2>{title}</h2><small>{description}</small></div><nav className="concentration-breadcrumb" aria-label="농도 그래프 상세 단계"><button className={selectedMonth===null?"selected":""} onClick={()=>{setSelectedMonth(null);setSelectedDay(null)}}>연간</button>{selectedMonth!==null&&<><i>›</i><button className={selectedDay===null?"selected":""} onClick={()=>setSelectedDay(null)}>{selectedMonth}월</button></>}{selectedDay!==null&&<><i>›</i><button className="selected">{selectedDay}일</button></>}</nav></header><div className="concentration-kpis"><div><small>표시 기간</small><b>{levelLabel}</b></div><div className="primary"><small>평균 농도</small><b>{periodMean.toFixed(2)} <i>wt%</i></b></div><div><small>계산된 농도 범위</small><b>{rawMin.toFixed(2)}–{rawMax.toFixed(2)} <i>wt%</i></b></div><div><small>설정·보호 기준범위</small><b>36.4–39.0 <i>wt%</i></b></div></div><div className="concentration-chart-shell"><div className="concentration-chart-meta"><div className="concentration-legend"><span className="mean"/>평균 농도 <span className="range"/>최소–최대 <span className="valid"/>설정·보호 기준범위</div><small>포인트를 눌러 월 → 일 → 시간 순으로 확인</small></div><div className="concentration-axis-unit">LiCl 농도 · wt%</div><div className="concentration-layout"><div className="concentration-y-axis">{ticks.map(value=><span key={value} style={{top:`${y(value)}%`}}>{value.toFixed(1)}</span>)}</div><div className="concentration-plot" style={{minWidth:plotWidth}}><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label={`${region} ${title}`}><defs><linearGradient id="concentrationArea" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#4ee7f0" stopOpacity=".24"/><stop offset="100%" stopColor="#4ee7f0" stopOpacity="0"/></linearGradient></defs>{ticks.map(value=><line key={value} x1="0" x2="100" y1={y(value)} y2={y(value)} className="concentration-grid"/>)}<rect x="0" y={y(39)} width="100" height={Math.max(0,y(36.4)-y(39))} className="concentration-valid-zone"/><polygon points={areaPoints} className="concentration-area"/><polygon points={bandPoints} className="concentration-band"/><polyline points={meanPoints} className="concentration-line"/>{rows.map((item,index)=><circle tabIndex={selectedDay===null?0:undefined} role={selectedDay===null?"button":undefined} onClick={()=>selectPoint(item.key)} onKeyDown={event=>{if(event.key==="Enter"||event.key===" ")selectPoint(item.key)}} key={item.key} cx={x(index)} cy={y(item.mean)} r="1.55" className={`concentration-dot${selectedDay===null?" clickable":""}`}><title>{item.label} · 평균 {item.mean.toFixed(2)} wt% · 범위 {item.min.toFixed(2)}–{item.max.toFixed(2)} wt%</title></circle>)}</svg><div className={`concentration-x-axis axis-${selectedMonth===null?"months":selectedDay===null?"days":"hours"}`} style={{gridTemplateColumns:`repeat(${rows.length},minmax(32px,1fr))`}}>{rows.map(item=><button disabled={selectedDay!==null} onClick={()=>selectPoint(item.key)} key={item.key}><i/>{item.label}</button>)}</div><div className="concentration-x-title">{selectedMonth===null?"월":selectedDay===null?"일 (날짜)":"시각 (24시간)"}</div></div></div></div></article>;
 }
 
 function InlineDetail({type,region,onClose}:{type:"dehum"|"unmet"|"area";region:CalculationRegion;onClose:()=>void}) {
@@ -469,7 +609,7 @@ function InlineDetail({type,region,onClose}:{type:"dehum"|"unmet"|"area";region:
     const x=(index:number)=>events.length>1?1.5+index/(events.length-1)*97:50;
     const ticks=Array.from({length:5},(_,i)=>plotMax-range*i/4);
     const xIndexes=events.length?Array.from(new Set([0,Math.round((events.length-1)/3),Math.round((events.length-1)*2/3),events.length-1])):[];
-    return <section className="inline-detail"><DetailHeader index="02" title="목표 제습 미충족 추이" region={region.label} onClose={onClose}/><div className="trace-action"><div><p id="trace-help">아래 점 또는 표의 행을 선택한 뒤 버튼을 누르면, 선택한 시간의 앞뒤 30분을 포함해 내부 계산을 수행하고 60초 단위로 집계합니다. 연속되거나 겹치는 구간은 합쳐 중복을 제거합니다. 예: 14시·15시 선택 → 13:30~16:30. 떨어진 구간은 별도로 표시합니다.</p><strong aria-live="polite">{selectedTime?"선택 "+selectedUnmetEvents.size+"개 · "+region.label:"먼저 분석할 점을 선택하세요."}</strong></div><button type="button" disabled={!selectedTime} aria-describedby="trace-help" onClick={()=>setTraceTime(Array.from(selectedUnmetEvents).map(index=>String(events[index].time)).sort())}>선택 시점의 60초별 상세 계산</button></div><div className="unmet-summary"><div><b>{n(trend.totalHours).toFixed(1)} h</b><small>상한 초과시간</small></div><div><b>{n(trend.averageHumidityExcess).toFixed(2)} g/kgDA</b><small>평균 초과량</small></div><div><b>{n(trend.maxHumidityExcess).toFixed(2)} g/kgDA</b><small>최대 초과량</small></div></div><div className="unmet-chart"><div className="unmet-y-title">급기 절대습도 (g/kgDA)</div><div className="unmet-y-axis">{ticks.map(tick=><span key={tick} style={{bottom:`${y(tick)}%`}}>{tick.toFixed(1)}</span>)}</div><div className="unmet-points">{ticks.map(tick=><em key={tick} style={{bottom:`${y(tick)}%`}}/>)}{events.map((item,index)=><button type="button" key={index} className={selectedUnmetEvents.has(index)?"selected":""} aria-pressed={selectedUnmetEvents.has(index)} aria-label={`${item.time} 급기 절대습도 ${n(item.supplyHumidity).toFixed(2)} g/kgDA`} title={`${item.time} · ${n(item.supplyHumidity).toFixed(2)} g/kgDA`} onClick={()=>toggleUnmetEvent(index)} style={{left:`${x(index)}%`,bottom:`${y(n(item.supplyHumidity))}%`}}/>)}<span className="unmet-upper-line" style={{bottom:`${y(accepted)}%`}}>허용상한 {accepted.toFixed(1)} g/kgDA</span><span className="unmet-average-line" style={{bottom:`${y(averageSupply)}%`}}>미충족 평균 {averageSupply.toFixed(2)} g/kgDA</span></div><div className="unmet-x-axis">{xIndexes.map(index=><span key={index} style={{left:`${x(index)}%`}}>{String(events[index]?.time||"").slice(5,16)}</span>)}</div><div className="unmet-x-title">발생 시각 (월-일 시:분)</div></div>{traceTime&&<SubstepTrace key={traceTime.join(",")} request={region.traceRequest} time={traceTime[0]} times={traceTime}/>}<p className="ld-event-note">LD 조건은 해당 시간 중 실제 가동 구간 기준입니다. 제습 L/G·용액온도 및 재생 용액온도는 가동시간 가중평균, 재생 L/G는 누적 용액·공기 질량비입니다. 정지 또는 이전 결과의 미기록 값은 —로 표시합니다. 표를 좌우로 밀어 운전조건을 확인하세요.</p><div className="event-table event-table-detailed"><div><b>발생시각</b><b>외기조건</b><b>LiCl 농도</b><b>급기 절대습도</b><b>상한 초과</b><b>제습 L/G</b><b>재생 L/G</b><b>제습 용액온도</b><b>재생 용액온도</b></div>{events.map((item,index)=><button type="button" key={index} className={selectedUnmetEvents.has(index)?"selected":""} aria-pressed={selectedUnmetEvents.has(index)} onClick={()=>toggleUnmetEvent(index)}><span>{String(item.time||"").slice(5)}</span><span className="outdoor-condition"><b>{n(item.outdoorTemp).toFixed(1)} °C</b><small>{n(item.outdoorHumidity).toFixed(2)} g/kgDA</small></span><span>{eventConcentration(item)>0?`${eventConcentration(item).toFixed(2)} wt%`:"–"}</span><span>{n(item.supplyHumidity).toFixed(2)} g/kgDA</span><span>+{n(item.humidityExcess).toFixed(2)}</span><span>{condition(item.absLg,"")}</span><span>{condition(item.regLg,"")}</span><span>{condition(item.absTemp," ℃")}</span><span>{condition(item.regTemp," ℃")}</span></button>)}</div></section>;
+    return <section className="inline-detail"><DetailHeader index="02" title="목표 제습 미충족 추이" region={region.label} onClose={onClose}/><div className="trace-action"><div><p id="trace-help">{!region.traceRequest&&"현재 연간 자료에는 내부 시간단계 추적값이 게시되지 않아 상세 재계산은 비활성화했습니다. 시간별 상태는 아래에서 확인할 수 있습니다. "}아래 점 또는 표의 행을 선택한 뒤 버튼을 누르면, 선택한 시간의 앞뒤 30분을 포함해 내부 계산을 수행하고 60초 단위로 집계합니다. 연속되거나 겹치는 구간은 합쳐 중복을 제거합니다. 예: 14시·15시 선택 → 13:30~16:30. 떨어진 구간은 별도로 표시합니다.</p><strong aria-live="polite">{selectedTime?"선택 "+selectedUnmetEvents.size+"개 · "+region.label:"먼저 분석할 점을 선택하세요."}</strong></div><button type="button" disabled={!selectedTime||!region.traceRequest} aria-describedby="trace-help" onClick={()=>setTraceTime(Array.from(selectedUnmetEvents).map(index=>String(events[index].time)).sort())}>선택 시점의 60초별 상세 계산</button></div><div className="unmet-summary"><div><b>{n(trend.totalHours).toFixed(1)} h</b><small>상한 초과시간</small></div><div><b>{n(trend.averageHumidityExcess).toFixed(2)} g/kgDA</b><small>평균 초과량</small></div><div><b>{n(trend.maxHumidityExcess).toFixed(2)} g/kgDA</b><small>최대 초과량</small></div></div><div className="unmet-chart"><div className="unmet-y-title">급기 절대습도 (g/kgDA)</div><div className="unmet-y-axis">{ticks.map(tick=><span key={tick} style={{bottom:`${y(tick)}%`}}>{tick.toFixed(1)}</span>)}</div><div className="unmet-points">{ticks.map(tick=><em key={tick} style={{bottom:`${y(tick)}%`}}/>)}{events.map((item,index)=><button type="button" key={index} className={selectedUnmetEvents.has(index)?"selected":""} aria-pressed={selectedUnmetEvents.has(index)} aria-label={`${item.time} 급기 절대습도 ${n(item.supplyHumidity).toFixed(2)} g/kgDA`} title={`${item.time} · ${n(item.supplyHumidity).toFixed(2)} g/kgDA`} onClick={()=>toggleUnmetEvent(index)} style={{left:`${x(index)}%`,bottom:`${y(n(item.supplyHumidity))}%`}}/>)}<span className="unmet-upper-line" style={{bottom:`${y(accepted)}%`}}>허용상한 {accepted.toFixed(1)} g/kgDA</span><span className="unmet-average-line" style={{bottom:`${y(averageSupply)}%`}}>미충족 평균 {averageSupply.toFixed(2)} g/kgDA</span></div><div className="unmet-x-axis">{xIndexes.map(index=><span key={index} style={{left:`${x(index)}%`}}>{String(events[index]?.time||"").slice(5,16)}</span>)}</div><div className="unmet-x-title">발생 시각 (월-일 시:분)</div></div>{traceTime&&<SubstepTrace key={traceTime.join(",")} request={region.traceRequest} time={traceTime[0]} times={traceTime}/>}<p className="ld-event-note">LD 조건은 해당 시간 중 실제 가동 구간 기준입니다. 제습 L/G·용액온도 및 재생 용액온도는 가동시간 가중평균, 재생 L/G는 누적 용액·공기 질량비입니다. 정지 또는 이전 결과의 미기록 값은 —로 표시합니다. 표를 좌우로 밀어 운전조건을 확인하세요.</p><div className="event-table event-table-detailed"><div><b>발생시각</b><b>외기조건</b><b>LiCl 농도</b><b>급기 절대습도</b><b>상한 초과</b><b>제습 L/G</b><b>재생 L/G</b><b>제습 용액온도</b><b>재생 용액온도</b></div>{events.map((item,index)=><button type="button" key={index} className={selectedUnmetEvents.has(index)?"selected":""} aria-pressed={selectedUnmetEvents.has(index)} onClick={()=>toggleUnmetEvent(index)}><span>{String(item.time||"").slice(5)}</span><span className="outdoor-condition"><b>{n(item.outdoorTemp).toFixed(1)} °C</b><small>{n(item.outdoorHumidity).toFixed(2)} g/kgDA</small></span><span>{eventConcentration(item)>0?`${eventConcentration(item).toFixed(2)} wt%`:"–"}</span><span>{n(item.supplyHumidity).toFixed(2)} g/kgDA</span><span>+{n(item.humidityExcess).toFixed(2)}</span><span>{condition(item.absLg,"")}</span><span>{condition(item.regLg,"")}</span><span>{condition(item.absTemp," ℃")}</span><span>{condition(item.regTemp," ℃")}</span></button>)}</div></section>;
   }
   const candidates=region.areaResults||[];const maxArea=Math.max(1,...candidates.map(item=>n(item.collectorArea)));return <section className="inline-detail"><DetailHeader index="03" title="집열기 면적별 재생열 커버율" region={region.label} onClose={onClose}/><div className="area-detail-bars">{candidates.map((item,index)=><div key={index}><span>{n(item.collectorArea).toLocaleString()} m²</span><i><b style={{width:`${n(item.monthlyMinimumCoverage)*100}%`}}/></i><strong>{(n(item.monthlyMinimumCoverage)*100).toFixed(1)}%</strong><small style={{width:`${n(item.collectorArea)/maxArea*100}%`}}/></div>)}</div></section>;
 }

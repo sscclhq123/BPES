@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 
 CACHE_DIR = Path(__file__).resolve().parents[1] / "data" / "default_ld_cache"
+PACKAGED_CACHE_DIR = Path(__file__).with_name("precomputed")
 SCHEMA = 2
 CATALOG_PATH = Path(__file__).with_name("default_ld_catalog.json")
 PRESETS = {
@@ -67,6 +68,14 @@ def published_default_keys():
 def signature(weather, kind, config, collector):
     # Hash bytes, not paths/mtime: portable across local and Vercel deployment.
     engine = Path(__file__).with_name("solar_ld_engine.py").read_bytes()
+    if getattr(config,"reg_model","liu") == "dong-numerical":
+        for name in ("dong_numerical_loop.py", "dong_regenerator.py", "dong_paper_reference.py",
+                     "licl_patek_klomfar.py", "dong_native.py", "dong_grid_kernel.c"):
+            engine += Path(__file__).with_name(name).read_bytes()
+    elif getattr(config,"reg_model","liu") != "liu":
+        for name in ("hybrid_loop.py","regeneration_hybrid.py","dong_regenerator.py",
+                     "chung_dong_research.py","chung_transfer.py"):
+            engine += Path(__file__).with_name(name).read_bytes()
     return hashlib.sha256(_json(dict(
         schema=SCHEMA, engine=hashlib.sha256(engine).hexdigest(),
         weather=hashlib.sha256(Path(weather).read_bytes()).hexdigest(),
@@ -105,9 +114,14 @@ def write_snapshot(key, result, summary, provenance, directory=CACHE_DIR):
 
 def read_snapshot(key, directory=CACHE_DIR):
     path = Path(directory) / f"{key}.npz"
+    if not path.is_file() and Path(directory) == CACHE_DIR:
+        packaged = PACKAGED_CACHE_DIR / f"{key}.npz"
+        if packaged.is_file():
+            path = packaged
     source = path
     if not path.is_file():
-        # Static assets keep the 234 datasets out of the Python function bundle.
+        # Legacy same-origin assets remain a fallback; the release build bundles
+        # only explicitly published exact-input snapshots, never all old caches.
         # Fixed same-site origin and hash-only filename; no user URL or credentials.
         if not os.environ.get("VERCEL") or directory != CACHE_DIR:
             return None

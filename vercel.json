@@ -1,24 +1,59 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "uv sync --python 3.12 --no-dev",
+  "buildCommand": "uv run --python 3.12 python scripts/build_r020_release.py",
+  "outputDirectory": "public",
   "functions": {
     "api/index.py": {
       "maxDuration": 300,
-      "includeFiles": "data/weather/tmy_collection/**/*.epw.gz",
-      "excludeFiles": "{data/default_ld_cache/**,backend/test_*.py,backend/outputs/**,backend/outputs_check/**,figures/**,GPT_WORK_HANDOFF.md}"
+      "includeFiles": "{data/weather/**/*.epw.gz,backend/native/*.so,backend/dong_grid_kernel.c,backend/annual_data/*.xz,backend/prepared_artifacts.json,backend/dong_study_results/*.json}",
+      "excludeFiles": "{public/**,studio/**,studio-source/**,figures/**,vendor/**,references/**,docs/**,data/default_ld_cache/**,backend/test_*.py,backend/outputs/**,backend/outputs_check/**,GPT_WORK_HANDOFF.md}"
     }
   },
   "routes": [
-    { "src": "/default-ld-cache/([a-f0-9]{64})\\.npz", "dest": "/data/default_ld_cache/$1.npz", "headers": {"Cache-Control": "public, max-age=31536000, immutable"} },
-    { "src": "/calculate", "dest": "/api/index.py?route=calculate" },
-    { "src": "/api/(.*)", "dest": "/api/index.py?route=$1" },
-    { "src": "/engine/styles.css", "dest": "/styles.css" },
-    { "src": "/engine/app.js", "dest": "/app.js" },
-    { "src": "/engine/vendor/(.*)", "dest": "/vendor/$1" },
-    { "src": "/engine/?", "dest": "/index.html" },
-    { "src": "/maps/(.*)", "dest": "/studio/maps/$1" },
-    { "src": "/_next/(.*)", "dest": "/studio/_next/$1" },
-    { "src": "/favicon.svg", "dest": "/studio/favicon.svg" },
-    { "src": "/?", "dest": "/studio/index.html" },
-    { "src": "/(.*)", "dest": "/studio/index.html" }
+    {
+      "src": "/calculate",
+      "dest": "/api/index.py?route=calculate"
+    },
+    {
+      "src": "/api/(.*)",
+      "dest": "/api/index.py?route=$1"
+    },
+    {
+      "src": "/engine/styles.css",
+      "dest": "/styles.css"
+    },
+    {
+      "src": "/engine/app.js",
+      "dest": "/app.js"
+    },
+    {
+      "src": "/engine/vendor/(.*)",
+      "dest": "/vendor/$1"
+    },
+    {
+      "src": "/engine/?",
+      "dest": "/index.html"
+    },
+    {
+      "src": "/maps/(.*)",
+      "dest": "/studio/maps/$1"
+    },
+    {
+      "src": "/_next/(.*)",
+      "dest": "/studio/_next/$1"
+    },
+    {
+      "src": "/favicon.svg",
+      "dest": "/studio/favicon.svg"
+    },
+    {
+      "src": "/?",
+      "dest": "/studio/index.html"
+    },
+    {
+      "src": "/(.*)",
+      "dest": "/studio/index.html"
+    }
   ]
 }

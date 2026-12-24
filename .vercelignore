@@ -1,0 +1,15 @@
+data/default_ld_cache/
+docs/
+figures/
+references/
+studio-source/
+backend/outputs/
+backend/outputs_check/
+backend/test_*.py
+backend/precomputed/
+backend/solar_results/
+backend/default_ld_catalog.json
+backend/default_ld_release.json
+__pycache__/
+*.pyc
+.env*
