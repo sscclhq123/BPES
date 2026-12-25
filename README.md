@@ -2,6 +2,8 @@
 
 [웹 프로그램](https://saldop.vercel.app/)에서 지역과 건물 조건을 정하고 월별 재생열 커버율 목표를 입력하면, 재생열 수요가 있는 모든 달에 목표를 충족하는 집열면적을 구합니다. 자동 선택 시 계산이 가능한 재생기 공급온도 중 소요 면적이 가장 작은 조건을 제시합니다.
 
+[LD·태양열 집열면적 계산 코드와 주석](calculation-source/) · [Python 소스 내려받기](https://saldop.vercel.app/downloads/SALDDP-Python.zip)
+
 ## 운영 자료와 계산 조건
 
 - 제습기의 평형 수증기압은 각 제습기 입구 용액 온도(°C)와 LiCl 질량분율에 따라 Pátek–Klomfar(2008)의 물성식으로 계산합니다. [EES LiCl 물성 라이브러리의 근거 문헌](https://fchart.com/ees/licl_help/hs10.htm)과 [압력 계산 예제](https://fchart.com/ees/licl_help/hs50.htm)를 참고했습니다. 사이트는 Python 구현을 사용합니다.

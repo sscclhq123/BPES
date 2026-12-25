@@ -58,3 +58,5 @@ if __name__=='__main__':
     validate()
     subprocess.run([sys.executable,str(ROOT/'scripts/build_dong_native.py')],check=True)
     print('Staged static assets:',stage_static(ROOT))
+    from scripts.publish_calculation_source import publish
+    print('Published annotated Python source:', publish(ROOT))

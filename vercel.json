@@ -12,6 +12,14 @@
   },
   "routes": [
     {
+      "src": "/downloads/SALDDP-Python[.]zip$",
+      "headers": {
+        "Content-Type": "application/zip",
+        "Content-Disposition": "attachment; filename=\"SALDDP-Python.zip\""
+      },
+      "dest": "/SALDDP-Python.zip"
+    },
+    {
       "src": "/calculate",
       "dest": "/api/index.py?route=calculate"
     },
