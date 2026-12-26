@@ -177,7 +177,7 @@ export default function Home() {
       <div className="calculating-copy screen-reveal"><p className="kicker">CALCULATION ENGINE</p><h1>설계 조합을<br/><em>계산하고 있습니다.</em></h1><p>시간별 기상조건과 LD 운전범위, 집열기 면적 후보를 순차적으로 평가합니다.</p></div>
       <ProgressDial progress={4} mode="calculating"/>
     </section>
-    <section className="batch-progress" aria-live="polite"><b>모든 지역 계산 완료 후 결과를 표시합니다.</b><p>개인 기상파일이나 직접 입력한 조건은 1년을 새로 해석하므로 몇 분이 걸릴 수 있습니다. 이 화면을 닫지 마세요.</p>{batchProgress.map(r=><p key={r.label}>{r.label} · {r.status}</p>)}</section>
+    <section className="batch-progress" aria-live="polite"><b>모든 지역 계산 완료 후 결과를 표시합니다.</b><p>개인 기상파일이나 직접 입력한 조건은 1년을 새로 해석하므로 1~2분 정도 걸릴 수 있습니다. 이 화면을 닫지 마세요.</p>{batchProgress.map(r=><p key={r.label}>{r.label} · {r.status}</p>)}</section>
     <nav className="step-rail">{steps.map(item=><button key={item.no} className="done" disabled><span>{item.no}</span>{item.label}</button>)}</nav>
   </main>;
 

@@ -19,7 +19,7 @@
 | 7 | [집열기 출력](backend/solar_ld_engine.py) · [월별 열수지와 면적 탐색](backend/server.py) | `collector_output_w_m2`, `prepare_ideal_monthly_solar`, `simulate_ideal_monthly_tes`, `calculate_collector_area_sweep` |
 | 8 | [재생기 공급온도 선택](backend/regional_temperature.py) | 월별 목표값을 만족하는 후보 중 소요 집열면적이 가장 작은 온도 |
 
-표준기상·표준건물 조건은 미리 해석한 702개 후보의 결과를 불러옵니다. 개인 기상파일이나 직접 입력한 건물 조건은 [연간 해석 요청](https://github.com/sscclhq123/BPES/blob/main/backend/custom_annual.py)이 같은 해석 순서로 1년(8760시간)을 새로 계산합니다. [기상파일 읽기](https://github.com/sscclhq123/BPES/blob/main/backend/weather_file.py)는 EPW와 시간별 표 자료(CSV, TXT, XLSX, XLS)를 읽고, [계산 시간 단축](https://github.com/sscclhq123/BPES/blob/main/backend/fast_annual.py)은 물성표 보간만 같은 값을 내는 코드로 바꿉니다. 계산식과 적분 시간간격은 같습니다.
+표준기상·표준건물 조건은 미리 해석한 702개 후보의 결과를 불러옵니다. 개인 기상파일이나 직접 입력한 건물 조건은 [연간 해석 요청](https://github.com/sscclhq123/BPES/blob/main/backend/custom_annual.py)이 같은 해석 순서로 1년(8760시간)을 새로 계산합니다. [기상파일 읽기](https://github.com/sscclhq123/BPES/blob/main/backend/weather_file.py)는 EPW와 시간별 표 자료(CSV, TXT, XLSX, XLS)를 읽고, [계산 시간 단축](https://github.com/sscclhq123/BPES/blob/main/backend/fast_annual.py)과 [시간간격 반복](https://github.com/sscclhq123/BPES/blob/main/backend/annual_step_kernel.c)은 물성표 보간과 수용액탱크의 시간 적분을 같은 값을 내는 코드로 바꿉니다. 계산식과 적분 시간간격은 같습니다.
 
 ## 내려받은 파일 실행
 

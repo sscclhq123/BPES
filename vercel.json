@@ -6,7 +6,7 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 300,
-      "includeFiles": "{data/weather/**/*.epw.gz,backend/native/*.so,backend/dong_grid_kernel.c,backend/annual_data/*.xz,backend/prepared_artifacts.json,backend/dong_study_results/*.json}",
+      "includeFiles": "{data/weather/**/*.epw.gz,backend/native/*,backend/*.c,backend/annual_data/*.xz,backend/prepared_artifacts.json,backend/dong_study_results/*.json}",
       "excludeFiles": "{public/**,studio/**,studio-source/**,figures/**,vendor/**,references/**,docs/**,data/default_ld_cache/**,backend/test_*.py,backend/outputs/**,backend/outputs_check/**,GPT_WORK_HANDOFF.md}"
     }
   },

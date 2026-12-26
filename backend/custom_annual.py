@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 
-from backend import dong_study_catalog as catalog, fast_annual, server, solar_ld_engine as engine
+from backend import annual_kernel, dong_study_catalog as catalog, fast_annual, server, solar_ld_engine as engine
 from backend import dong_solar_bridge as bridge
 from backend.automatic_regenerator_design import preliminary_design
 from backend.default_load_cache import PRESETS, default_payload
@@ -164,6 +164,7 @@ def solve(payload):
         raise ValueError('화면을 새로 고친 뒤 다시 계산하세요.')
     finite(payload, 'buildingArea', 0, 1e8, '건축면적(m²)')
     fast_annual.install()
+    annual_kernel.install()
     record = stored_record(payload)
     if record is not None and record['status'] == 'infeasible':
         return dict(status='infeasible', reason=record.get('reason') or '이 온도에서는 수용액을 재생할 수 없는 시간이 있습니다.')

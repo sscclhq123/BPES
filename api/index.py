@@ -32,10 +32,11 @@ class handler(BaseHTTPRequestHandler):
         path = self._route()
         if path in {"/api", "/api/", "/api/health"}:
             from backend.dong_native import kernel, identity
+            from backend.annual_kernel import kernel as annual_kernel
             from backend.published_artifacts import manifest
             prepared = manifest()
             body=json.dumps(dict(ok=True,runtime='vercel-python',model='dong-numerical',
-                                 revision='R003',webRevision='R020',automaticSizing=True,automaticTemperatureSelection=True,customAnnual=True,solarSizing='dong30-load-to-ideal-monthly-tes',dongStudyProfile='R012-dong30-fixed-flow-estimated-ntu-v1',
+                                 revision='R003',webRevision='R020',automaticSizing=True,automaticTemperatureSelection=True,customAnnual=True,annualStepKernel=annual_kernel() is not None,solarSizing='dong30-load-to-ideal-monthly-tes',dongStudyProfile='R012-dong30-fixed-flow-estimated-ntu-v1',
                                  absorberPressure=prepared.get('pressure'),checkedCases=prepared.get('checked'),infeasibleCases=prepared.get('infeasible'),
                                  preparedAnnualCases=len(prepared.get('loads',{})),preparedSolarResponses=len(prepared.get('responses',{})),
                                  nativeKernel=kernel() is not None,kernelIdentity=identity())).encode()

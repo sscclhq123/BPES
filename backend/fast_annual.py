@@ -3,16 +3,46 @@
 The solver sources are part of the stored-result keys and stay untouched. This
 module only supplies equivalent inputs to them:
 - FastProperties: the piecewise-linear PK table evaluated without numpy calls.
+- saved_tables: the same table values, stored when the site is built.
 - HourlyWeather: plain hourly records instead of a pandas Series per hour.
 backend/test_custom_annual.py checks exact equality with the reference code.
 """
 from collections import namedtuple
+import hashlib
 import math
+from functools import lru_cache
+from pathlib import Path
 import time
 
+import numpy as np
 import pandas as pd
 
-from backend import dong_numerical_loop as loop
+from backend import dong_native, dong_numerical_loop as loop
+
+
+def tables_path():
+    digest = hashlib.sha256()
+    for name in ('licl_patek_klomfar.py', 'dong_numerical_loop.py'):
+        digest.update(Path(__file__).with_name(name).read_bytes())
+    return Path(__file__).parent / 'native' / f'pk-{digest.hexdigest()[:16]}.npz'
+
+
+def save_tables():
+    """Build step: keep the full PK table so that a new server starts quickly."""
+    h, p, grid = dong_native.tables()
+    path = tables_path()
+    path.parent.mkdir(exist_ok=True)
+    np.savez(path, h=h, p=p, grid=grid)
+    return path
+
+
+@lru_cache(maxsize=1)
+def saved_tables():
+    path = tables_path()
+    if not path.is_file():
+        return None
+    with np.load(path, allow_pickle=False) as data:
+        return tuple(np.ascontiguousarray(data[n]) for n in ('h', 'p', 'grid'))
 
 
 class FastProperties(loop.TabulatedProperties):
@@ -27,7 +57,8 @@ class FastProperties(loop.TabulatedProperties):
     def columns(self, index):
         found = self.lists.get(index)
         if found is None:
-            h, p = self.row(index)
+            saved = saved_tables()
+            h, p = self.row(index) if saved is None else (saved[0][index], saved[1][index])
             found = self.lists[index] = (h.tolist(), p.tolist())
         return found
 
@@ -106,6 +137,8 @@ def install():
     """Equivalent table for every solver call in this process."""
     if not isinstance(loop.PROPERTIES, FastProperties):
         loop.PROPERTIES = FastProperties()
+        if saved_tables() is not None:
+            dong_native.tables = saved_tables
 
 
 def hourly(weather, deadline=None):

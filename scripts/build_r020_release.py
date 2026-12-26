@@ -57,6 +57,9 @@ def validate(root=ROOT, *, partial=False):
 if __name__=='__main__':
     validate()
     subprocess.run([sys.executable,str(ROOT/'scripts/build_dong_native.py')],check=True)
+    from backend import annual_kernel, fast_annual
+    print('Built annual step kernel:',annual_kernel.build(ROOT/'backend/native').name)
+    print('Saved property table:',fast_annual.save_tables().name)
     print('Staged static assets:',stage_static(ROOT))
     from scripts.publish_calculation_source import publish
     print('Published annotated Python source:', publish(ROOT))

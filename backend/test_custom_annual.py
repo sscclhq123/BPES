@@ -5,14 +5,15 @@ import io
 import os
 import tempfile
 import unittest
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from backend import custom_annual, dong_study_catalog as catalog, fast_annual, server, solar_ld_engine as engine
+from backend import annual_kernel, custom_annual, dong_study_catalog as catalog, fast_annual, server, solar_ld_engine as engine
 from backend.default_load_cache import PRESETS, default_payload
+from backend.dong_fixed_flow_study import run_case
 from backend.dong_numerical_loop import TabulatedProperties
 from backend.weather_file import to_epw
 
@@ -64,6 +65,32 @@ class Fast(unittest.TestCase):
         for change in (dict(airflow=0), dict(airflow=float('nan')), dict(airflow='7000'), dict(operationHours=10),
                        dict(regenTemp=75), dict(solutionConcentration=45)):
             with self.assertRaises(ValueError): custom_annual.configuration(dict(request(), **change))
+
+
+@unittest.skipIf(annual_kernel.kernel() is None, 'needs a C compiler')
+class Kernel(unittest.TestCase):
+    CASES = (('seoul_epw', 'office_medium', 70, 210, {}, '2001-07-01', 6), ('seoul_epw', 'office_medium', 70, 150, {}, '2001-07-24', 6),
+             ('seoul_epw', 'office_medium', 70, 210, dict(solutionConcentration=36.5, lgMode='fixed', absTempMode='fixed', absSolutionTemp=30, targetAbsHumidity=8), '2001-07-01', 4),
+             ('manila_tmy', 'hospital_small', 70, 1500, {}, '2001-01-01', 2), ('berlin_tmyx', 'office_small', 60, 60, {}, '2001-06-01', 20))
+
+    def test_every_hourly_value_equals_the_python_loop(self):
+        fast_annual.install()
+        for city, preset, temp, count, change, start, days in self.CASES:
+            ask = dict(request(city, preset, temp), **change)
+            cfg, col = custom_annual.configuration(ask)
+            weather = custom_annual.read_weather(ask, cfg, col)
+            begin = pd.Timestamp(start)
+            weather = weather[(weather.time >= begin) & (weather.time < begin + pd.Timedelta(days=days))].reset_index(drop=True)
+            cfg = replace(cfg, reg_installed_modules=count)
+            annual_kernel.install(); quick = engine._run_simulation
+            self.assertTrue(quick.substep_kernel)
+            compiled = run_case(fast_annual.hourly(weather), cfg, col)
+            engine._run_simulation = quick.reference
+            try: python = run_case(fast_annual.hourly(weather), cfg, col)
+            finally: engine._run_simulation = quick
+            pd.testing.assert_frame_equal(compiled[1], python[1], check_exact=True)
+            pd.testing.assert_frame_equal(compiled[2], python[2], check_exact=True)
+            self.assertEqual(compiled[0]['metrics'], python[0]['metrics'])
 
 
 class Weather(unittest.TestCase):
