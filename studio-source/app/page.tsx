@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { animate, stagger } from "animejs";
 import SubstepTrace from "./SubstepTrace";
+import {annualDesign,isEpw,packWeather} from "./annualDesign";
 import LdFlowDiagnostics,{type FlowData} from "./LdFlowDiagnostics";
 import LdSchematic from "./LdSchematic";
 import LdPerformance, {type PerformanceData} from "./LdPerformance";
@@ -25,6 +26,7 @@ type TemperatureSelection = {mode:string;selectedRegenTemp:number;selectedTesSup
 type CalculationSummary = { primaryKey:string; regions:(CalculationRegion&{temperatureSelection?:TemperatureSelection;ldPerformance?:PerformanceData;warnings?:string[];regeneratorModel?:Record<string,unknown>})[]; failedCount:number;failures?:Array<{key:string;label:string;reason:string}> };
 type Design = {
   weatherMode: "standard" | "upload"; weatherDataset: string; weatherDatasets: string[]; analysisPeriod: "annual" | "custom"; simulationMonths: number[];
+  uploadLatitude:number; uploadLongitude:number; uploadTimezone:number;
   buildingInputMode: "template" | "custom"; buildingUse: string; buildingSize: string; mallParking: "no" | "yes";
   buildingArea: number; parkingArea: number; parkingCollectorCoverage: number; operationHours: number; airflow: number;
   targetAbsHumidity: number; targetHumidityTolerance: number; solutionConcentration: number; lgRatio: number; absSolutionTemp:number; regenTemp: number|"";
@@ -37,7 +39,7 @@ type Design = {
 };
 
 const initialDesign: Design = {
-  weatherMode: "standard", weatherDataset: "seoul_epw", weatherDatasets: ["seoul_epw"], analysisPeriod:"annual", simulationMonths:Array.from({length:12},(_,index)=>index+1), buildingInputMode: "template", buildingUse: "", buildingSize: "", mallParking: "no",
+  weatherMode: "standard", weatherDataset: "seoul_epw", weatherDatasets: ["seoul_epw"], analysisPeriod:"annual", simulationMonths:Array.from({length:12},(_,index)=>index+1), uploadLatitude:37.5665, uploadLongitude:126.978, uploadTimezone:9, buildingInputMode: "template", buildingUse: "", buildingSize: "", mallParking: "no",
   buildingArea: 4982, parkingArea: 1800, parkingCollectorCoverage: 35, operationHours: 9, airflow: 7745,
   targetAbsHumidity: 10, targetHumidityTolerance: 0.5, solutionConcentration: 38, lgRatio: 1, absSolutionTemp:25, regenTemp: "",
   ldDesignMode:"auto", regenTemperatureMode:"regional-auto", lgMode:"auto", absTempMode:"auto", regenMode:"auto",
@@ -122,24 +124,35 @@ export default function Home() {
     setResultSummary(null); setCalculationError(""); setStudyCases([]);setAutoBase(design);
     setView("autosizing");
     try {
-      if(design.weatherMode!=="standard")throw new Error("업로드 기상의 자동 설계는 별도 연간 계산·검토가 필요합니다. 다른 기상의 대수를 대신 적용하지 않습니다.");
+      const uploaded=design.weatherMode==='upload';
+      if(uploaded&&!weatherFile)throw new Error('기상파일을 선택하세요.');
+      const packed=uploaded&&weatherFile?await packWeather(weatherFile,{latitude:design.uploadLatitude,longitude:design.uploadLongitude,timezone:design.uploadTimezone}):undefined;
+      const targets=uploaded?[{key:'upload',label:weatherFile?.name||'개인 기상파일'}]:design.weatherDatasets.map(key=>({key,label:regionGeo[key].name}));
+      const mark=(key:string,status:string,error='')=>setBatchProgress(current=>current.map((x,i)=>targets[i]?.key===key?{...x,status,error}:x));
+      const automatic=design.regenTemperatureMode==='regional-auto';
+      const stored=!uploaded&&design.buildingInputMode==='template'&&design.analysisPeriod==='annual';
       const regions:CalculationSummary['regions']=[];
       const failures:NonNullable<CalculationSummary['failures']>=[];
-      setBatchProgress(design.weatherDatasets.map(city=>({label:regionGeo[city].name,status:'대기',error:''})));
-      for(const city of design.weatherDatasets){
-        const automatic=design.regenTemperatureMode==='regional-auto';
-        setBatchProgress(current=>current.map(x=>x.label===regionGeo[city].name?{...x,status:automatic?'60·65·70°C 집열기 면적 비교 중':'집열기 면적 산정 중'}:x));
+      setBatchProgress(targets.map(x=>({label:x.label,status:'대기',error:''})));
+      for(const {key,label} of targets){
         try {
-          const payload={...design,studyProfile,weatherDataset:city,analysisPeriodMode:design.analysisPeriod==='annual'?'annual':'custom',...(!automatic?{tesSupplyTemp:Number(design.regenTemp)+5}:{})};
-          const response=await fetch(automatic?'/api/temperature-design':'/api/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-          const data=await response.json();
-          if(!response.ok||data.error)throw new Error(data.error||'집열기 면적 산정에 실패했습니다.');
-          regions.push({...data,key:city,label:regionGeo[city].name,temperatureSelection:data.temperatureSelection||{mode:'manual',selectedRegenTemp:Number(design.regenTemp),selectedTesSupplyTemp:payload.tesSupplyTemp,candidates:[]}});
-          setBatchProgress(current=>current.map(x=>x.label===regionGeo[city].name?{...x,status:'완료'}:x));
+          const payload={...design,studyProfile,weatherDataset:key,analysisPeriodMode:design.analysisPeriod==='annual'?'annual':'custom',...(!automatic?{tesSupplyTemp:Number(design.regenTemp)+5}:{}),
+            ...(design.buildingInputMode==='custom'?{mallParking:design.parkingArea>0?'yes':'no'}:{}),...(packed?{weatherFile:packed}:{})};
+          let data;
+          if(stored){
+            // Standard weather and building: read the stored annual loads first.
+            mark(key,automatic?'60·65·70°C 집열기 면적 비교 중':'집열기 면적 산정 중');
+            const response=await fetch(automatic?'/api/temperature-design':'/api/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+            const answer=await response.json();
+            if(response.ok&&!answer.error)data=answer;
+          }
+          if(!data)data=await annualDesign(payload,automatic?[60,65,70]:[Number(design.regenTemp)],automatic,text=>mark(key,text));
+          regions.push({...data,key,label,temperatureSelection:data.temperatureSelection||{mode:'manual',selectedRegenTemp:Number(design.regenTemp),selectedTesSupplyTemp:payload.tesSupplyTemp,candidates:[]}});
+          mark(key,'완료');
         } catch(error) {
           const reason=error instanceof Error?error.message:'계산 응답 확인 실패';
-          failures.push({key:city,label:regionGeo[city].name,reason});
-          setBatchProgress(current=>current.map(x=>x.label===regionGeo[city].name?{...x,status:'미산정',error:reason}:x));
+          failures.push({key,label,reason});
+          mark(key,'미산정',reason);
         }
       }
       if(!regions.length)throw new Error(failures.map(r=>`${r.label}: ${r.reason}`).join(' / '));
@@ -164,7 +177,7 @@ export default function Home() {
       <div className="calculating-copy screen-reveal"><p className="kicker">CALCULATION ENGINE</p><h1>설계 조합을<br/><em>계산하고 있습니다.</em></h1><p>시간별 기상조건과 LD 운전범위, 집열기 면적 후보를 순차적으로 평가합니다.</p></div>
       <ProgressDial progress={4} mode="calculating"/>
     </section>
-    <section className="batch-progress" aria-live="polite"><b>모든 지역 계산 완료 후 결과를 표시합니다.</b>{batchProgress.map(r=><p key={r.label}>{r.label} · {r.status}</p>)}</section>
+    <section className="batch-progress" aria-live="polite"><b>모든 지역 계산 완료 후 결과를 표시합니다.</b><p>개인 기상파일이나 직접 입력한 조건은 1년을 새로 해석하므로 몇 분이 걸릴 수 있습니다. 이 화면을 닫지 마세요.</p>{batchProgress.map(r=><p key={r.label}>{r.label} · {r.status}</p>)}</section>
     <nav className="step-rail">{steps.map(item=><button key={item.no} className="done" disabled><span>{item.no}</span>{item.label}</button>)}</nav>
   </main>;
 
@@ -174,7 +187,7 @@ export default function Home() {
       <p>Dong 연간 재생열 → 시간별 집열량 → 이상적 월간 TES → 목표 커버율 {design.targetSolarShare}%의 최소 집열기 면적</p>
       {calculationError&&<p role="alert">{calculationError}</p>}
       <ul aria-live="polite">{batchProgress.map(x=><li key={x.label}>{x.label} · {x.status}</li>)}</ul>
-      <p>사전 계산이 완료되지 않은 LD 조건은 별도 연간 계산이 필요합니다. 다른 온도·규모나 기존 모델 결과를 대신 사용하지 않습니다.</p>
+      <p>입력한 조건의 연간 해석이 끝나지 않으면 다른 조건의 결과를 대신 표시하지 않습니다.</p>
       <button onClick={()=>{if(autoBase)setDesign(autoBase);setCalculationError('');setStep(3);setView('wizard');}}>입력 조건으로 돌아가기</button>
     </section>
   </main>;
@@ -221,7 +234,7 @@ export default function Home() {
             <div className="step-actions"><span>{step+1} / 4</span>{step===3?<span className="final-hint">오른쪽 원에서 계산 시작</span>:<span />}</div>
           </div>
         )}
-        <ProgressDial progress={progress} mode={view === "calculating" ? "calculating" : step === 3 ? "ready" : "wizard"} onCalculate={startCalculation} calculateEnabled={!ldRangeError&&!solarRangeError} onNext={view === "wizard" && step < 3 && (step!==1 || design.buildingInputMode!=="template" || Boolean(design.buildingUse&&design.buildingSize)) && !(step===2&&ldRangeError) ? ()=>setStep(step+1) : undefined} onPrev={view === "wizard" && step > 0 ? ()=>setStep(step-1) : undefined} buildingUse={design.buildingUse} buildingSize={design.buildingSize} ldError={step===2&&ldRangeError} />
+        <ProgressDial progress={progress} mode={view === "calculating" ? "calculating" : step === 3 ? "ready" : "wizard"} onCalculate={startCalculation} calculateEnabled={!ldRangeError&&!solarRangeError} onNext={view === "wizard" && step < 3 && !(step===0&&design.weatherMode==="upload"&&!weatherFile) && (step!==1 || design.buildingInputMode!=="template" || Boolean(design.buildingUse&&design.buildingSize)) && !(step===2&&ldRangeError) ? ()=>setStep(step+1) : undefined} onPrev={view === "wizard" && step > 0 ? ()=>setStep(step-1) : undefined} buildingUse={design.buildingUse} buildingSize={design.buildingSize} ldError={step===2&&ldRangeError} />
       </section>
       {view==="calculating"&&<><iframe className="calculation-frame" title="SALDDP 계산 엔진" src={appUrl} onLoad={(event)=>{if(design.weatherMode==="upload"&&weatherFile)event.currentTarget.contentWindow?.postMessage({type:"saldop:weather-file",file:weatherFile},window.location.origin);}}/><section className="batch-progress" aria-live="polite"><b>모든 지역 계산 완료 후 결과를 표시합니다.</b>{batchProgress.map((r,i)=><p key={i}>{r.label} · {r.status}{r.error&&<small> — {r.error}</small>}</p>)}{calculationError&&<><p role="alert">{calculationError}</p><button onClick={()=>{setCalculationError("");(document.querySelector(".calculation-frame") as HTMLIFrameElement)?.contentWindow?.postMessage({type:"saldop:retry-failed"},window.location.origin)}}>실패 지역만 재시도</button></>}</section></>}
       <nav className="step-rail">{steps.map((item,index)=><button key={item.no} className={index===step&&view==="wizard"?"active":index<progress?"done":""} onClick={()=>{if(view==="wizard")setStep(index)}}><span>{item.no}</span>{item.label}</button>)}</nav>
@@ -317,7 +330,7 @@ function SystemOverview({onBack,onNext,reset}:{onBack:()=>void;onNext:()=>void;r
       </div>
       {detail&&activeDetail!==0&&activeDetail!==1&&activeDetail!==2&&activeDetail!==3&&<aside className="scene-detail-panel" role="dialog" aria-modal="true" aria-label={`${detail.label} 상세 설명`}><button type="button" className="scene-detail-close" aria-label="상세 설명 닫기" onClick={()=>setActiveDetail(null)}>×</button><b>{detail.no}</b><div><span>{detail.label}</span><h3>{detail.title}</h3><p>{detail.body}</p></div></aside>}
     </div>
-    <div className="overview-grid"><article><span>USER INPUT</span><h3>사용자가 정하는 요구조건</h3><p>지역·건물·LD 조건과 재생 공급 용액 온도, 집열기 종류, 목표 재생열 커버율, TES 공급·환수 온도를 설정합니다. 변경 LD 조건은 별도 연간 계산이 필요합니다.</p></article><article><span>PROGRAM OUTPUT</span><h3>프로그램 산정 결과</h3><p>목표 커버율에 필요한 집열기 면적, 월별 재생열 요구량·태양열 공급량·보조열량을 산정합니다. 농도·급기 습도·제습 및 재생 유효도도 함께 확인합니다.</p></article></div><div className="storyboard"><span>USE SCENARIO</span><ol><li><b>1</b><p>적용 지역과 표준 건물·규모를 선택합니다.</p></li><li><b>2</b><p>재생 공급 용액 온도를 입력합니다.</p></li><li><b>3</b><p>집열기·목표 커버율·TES 조건과 이상적 가정을 확인합니다.</p></li><li><b>4</b><p>산정된 집열기 면적과 월별 커버율·LD 성능을 비교합니다.</p></li></ol></div><p className="scope-note"><b>초기 산정 범위</b> Park 제습–Dong 재생–공통 수용액탱크에서 구한 재생열을 기존 태양열·이상적 월간 TES 계산에 연결합니다. 집열기 면적을 초기 추정하며 실제 TES 용량·열원 성능·경제성은 별도 검토가 필요합니다.</p><footer className="overview-actions"><button onClick={onBack}>← 인트로로</button><button onClick={onNext}>기상데이터 선택 시작 <i>→</i></button></footer></section>{portalReady&&activeDetail!==null&&activeDetail!==2&&createPortal(<button type="button" className="schematic-global-close" aria-label="스케메틱 상세 설명 닫기" onClick={()=>setActiveDetail(null)}>×</button>,document.body)}</main>;
+    <div className="overview-grid"><article><span>USER INPUT</span><h3>사용자가 정하는 요구조건</h3><p>지역·건물·LD 조건과 재생 공급 용액 온도, 집열기 종류, 목표 재생열 커버율, TES 공급·환수 온도를 설정합니다. 표준 조건은 저장된 연간 해석 결과를 사용하고, 그 밖의 조건은 입력값으로 연간 해석을 새로 수행합니다.</p></article><article><span>PROGRAM OUTPUT</span><h3>프로그램 산정 결과</h3><p>목표 커버율에 필요한 집열기 면적, 월별 재생열 요구량·태양열 공급량·보조열량을 산정합니다. 농도·급기 습도·제습 및 재생 유효도도 함께 확인합니다.</p></article></div><div className="storyboard"><span>USE SCENARIO</span><ol><li><b>1</b><p>적용 지역과 표준 건물·규모를 선택합니다.</p></li><li><b>2</b><p>재생 공급 용액 온도를 입력합니다.</p></li><li><b>3</b><p>집열기·목표 커버율·TES 조건과 이상적 가정을 확인합니다.</p></li><li><b>4</b><p>산정된 집열기 면적과 월별 커버율·LD 성능을 비교합니다.</p></li></ol></div><p className="scope-note"><b>초기 산정 범위</b> Park 제습–Dong 재생–공통 수용액탱크에서 구한 재생열을 기존 태양열·이상적 월간 TES 계산에 연결합니다. 집열기 면적을 초기 추정하며 실제 TES 용량·열원 성능·경제성은 별도 검토가 필요합니다.</p><footer className="overview-actions"><button onClick={onBack}>← 인트로로</button><button onClick={onNext}>기상데이터 선택 시작 <i>→</i></button></footer></section>{portalReady&&activeDetail!==null&&activeDetail!==2&&createPortal(<button type="button" className="schematic-global-close" aria-label="스케메틱 상세 설명 닫기" onClick={()=>setActiveDetail(null)}>×</button>,document.body)}</main>;
 }
 
 function ProgressDial({progress,mode,onCalculate,calculateEnabled=true,onNext,onPrev,buildingUse,buildingSize,ldError=false}:{progress:number;mode:string;onCalculate?:()=>void;calculateEnabled?:boolean;onNext?:()=>void;onPrev?:()=>void;buildingUse?:string;buildingSize?:string;ldError?:boolean}) {
@@ -346,7 +359,7 @@ function StepFields({step,design,update,weatherFile,onWeatherFile}:{step:number;
       update("weatherDataset",selected[0]);
     };
     const toggleMonth=(month:number)=>{const selected=design.simulationMonths.includes(month)?design.simulationMonths.filter(item=>item!==month):[...design.simulationMonths,month].sort((a,b)=>a-b);if(selected.length)update("simulationMonths",selected)};
-    return <div className="field-stack"><div className="choice-pills"><button className={design.weatherMode==="standard"?"selected":""} onClick={()=>update("weatherMode","standard")}>표준 기상데이터</button><button className={design.weatherMode==="upload"?"selected":""} onClick={()=>update("weatherMode","upload")}>개인 기상데이터</button></div>{design.weatherMode==="standard"?<fieldset className="region-selector"><legend>지역 선택 <span>{design.weatherDatasets.length}개 선택 · ASHRAE 169 Climate Zone</span></legend><div>{regions.map(([key,label,zone])=><label key={key} className={design.weatherDatasets.includes(key)?"selected":""}><input type="checkbox" checked={design.weatherDatasets.includes(key)} onChange={()=>toggleRegion(key)}/><i/><span>{label}<small>CZ {zone}</small></span></label>)}</div></fieldset>:<label className="weather-file-field">개인 기상파일<span className="weather-file-drop"><input type="file" accept=".xlsx,.xls,.csv,.txt,.epw" onChange={event=>onWeatherFile(event.target.files?.[0]||null)} /><b>{weatherFile?.name||"Excel, CSV 또는 EPW 파일 선택"}</b><i>UPLOAD ↗</i></span><small>지원 형식 · XLSX / XLS / CSV / TXT / EPW</small></label>}<div className="period-control"><label>분석 기간<select value={design.analysisPeriod} onChange={e=>{const mode=e.target.value as Design["analysisPeriod"];update("analysisPeriod",mode);if(mode==="annual")update("simulationMonths",Array.from({length:12},(_,index)=>index+1))}}><option value="annual">1년 전체</option><option value="custom">월별 다중선택</option></select></label>{design.analysisPeriod==="custom"&&<fieldset className="month-selector"><legend>계산할 월 <span>{design.simulationMonths.length}개월</span></legend><div>{Array.from({length:12},(_,index)=>index+1).map(month=><button type="button" key={month} className={design.simulationMonths.includes(month)?"selected":""} onClick={()=>toggleMonth(month)}>{month}월</button>)}</div></fieldset>}</div></div>;
+    return <div className="field-stack"><div className="choice-pills"><button className={design.weatherMode==="standard"?"selected":""} onClick={()=>update("weatherMode","standard")}>표준 기상데이터</button><button className={design.weatherMode==="upload"?"selected":""} onClick={()=>update("weatherMode","upload")}>개인 기상데이터</button></div>{design.weatherMode==="standard"?<fieldset className="region-selector"><legend>지역 선택 <span>{design.weatherDatasets.length}개 선택 · ASHRAE 169 Climate Zone</span></legend><div>{regions.map(([key,label,zone])=><label key={key} className={design.weatherDatasets.includes(key)?"selected":""}><input type="checkbox" checked={design.weatherDatasets.includes(key)} onChange={()=>toggleRegion(key)}/><i/><span>{label}<small>CZ {zone}</small></span></label>)}</div></fieldset>:<label className="weather-file-field">개인 기상파일<span className="weather-file-drop"><input type="file" accept=".xlsx,.xls,.csv,.txt,.epw" onChange={event=>onWeatherFile(event.target.files?.[0]||null)} /><b>{weatherFile?.name||"Excel, CSV 또는 EPW 파일 선택"}</b><i>UPLOAD ↗</i></span><small>지원 형식 · XLSX / XLS / CSV / TXT / EPW · 1년 시간별 자료. EPW가 아니면 기상청 ASOS 시간자료의 열(일시, 기온(°C), 습도(%), 일사(MJ/m2))이 필요합니다.</small></label>}{design.weatherMode==="upload"&&weatherFile&&!isEpw(weatherFile)&&<div className="field-grid"><NumberField label="관측지점 위도" unit="°" value={design.uploadLatitude} step={.01} min={-90} max={90} onChange={v=>update("uploadLatitude",v)}/><NumberField label="관측지점 경도" unit="°" value={design.uploadLongitude} step={.01} min={-180} max={180} onChange={v=>update("uploadLongitude",v)}/><NumberField label="표준시 (UTC+)" unit="h" value={design.uploadTimezone} step={.5} min={-12} max={14} onChange={v=>update("uploadTimezone",v)}/></div>}<div className="period-control"><label>분석 기간<select value={design.analysisPeriod} onChange={e=>{const mode=e.target.value as Design["analysisPeriod"];update("analysisPeriod",mode);if(mode==="annual")update("simulationMonths",Array.from({length:12},(_,index)=>index+1))}}><option value="annual">1년 전체</option><option value="custom">월별 다중선택</option></select></label>{design.analysisPeriod==="custom"&&<fieldset className="month-selector"><legend>계산할 월 <span>{design.simulationMonths.length}개월</span></legend><div>{Array.from({length:12},(_,index)=>index+1).map(month=><button type="button" key={month} className={design.simulationMonths.includes(month)?"selected":""} onClick={()=>toggleMonth(month)}>{month}월</button>)}</div></fieldset>}</div></div>;
   }
   if(step===1) {
     const defaults:Record<string,[number,number,number]> = {office_small:[511,795,9],office_medium:[4982,7745,9],office_large:[46320,72004,9],mall_small:[1147,4486,12],mall_medium:[2294,8973,12],mall_large:[5226,22220,12],residential_small:[1567,1517,24],residential_medium:[3135,3034,24],residential_large:[7837,7519,24],hospital_small:[4487,12702,24],hospital_medium:[11218,31755,24],hospital_large:[22436,63510,24],factory_small:[2418,2707,12],factory_medium:[4835,5414,12],factory_large:[9670,10828,24],agriculture_small:[300,2500,24],agriculture_medium:[1500,14500,24],agriculture_large:[6000,62000,24]};
@@ -368,7 +381,7 @@ function StepFields({step,design,update,weatherFile,onWeatherFile}:{step:number;
       <section className="ld-requirements"><h3>재생 공급 용액 온도</h3>
         <label>재생 온도 선택 방식<select value={design.regenTemperatureMode} aria-describedby="regen-mode-help" onChange={e=>update('regenTemperatureMode',e.target.value as Design['regenTemperatureMode'])}><option value="regional-auto">지역별 자동 선택 · 최소 집열기 면적</option><option value="manual">직접 온도 설정</option></select></label>
         <p id="regen-mode-help">{design.regenTemperatureMode==='regional-auto'?'60·65·70°C와 TES 공급 65·70·75°C를 각각 비교합니다. 지역별로 목표 커버율을 만족하는 후보 중 집열기 면적이 가장 작은 온도를 선택합니다.':'입력한 재생 온도보다 TES 공급 온도를 5°C 높게 자동 설정합니다.'}</p>
-        {design.regenTemperatureMode==='manual'&&<><label htmlFor="regen-study-temp">공급 용액 온도 (°C)</label><span className="number-wrap"><input id="regen-study-temp" type="number" min="50" max="70" step="any" required placeholder="50–70" value={design.regenTemp} aria-describedby="regen-study-help" aria-invalid={design.regenTemp!==""&&(design.regenTemp<50||design.regenTemp>70)} onChange={e=>update("regenTemp",e.target.value===""?"":Number(e.target.value))}/><i>°C</i></span><p id="regen-study-help">60·65·70°C는 사전 계산 대상입니다. 그 외 온도는 별도 연간 계산이 필요하며 보간하지 않습니다. 입력 온도는 연중 고정합니다.</p><div className="study-temperature-buttons">{[60,65,70].map(t=><button type="button" key={t} aria-pressed={design.regenTemp===t} onClick={()=>update("regenTemp",t)}>{t}°C</button>)}</div></>}
+        {design.regenTemperatureMode==='manual'&&<><label htmlFor="regen-study-temp">공급 용액 온도 (°C)</label><span className="number-wrap"><input id="regen-study-temp" type="number" min="50" max="70" step="any" required placeholder="50–70" value={design.regenTemp} aria-describedby="regen-study-help" aria-invalid={design.regenTemp!==""&&(design.regenTemp<50||design.regenTemp>70)} onChange={e=>update("regenTemp",e.target.value===""?"":Number(e.target.value))}/><i>°C</i></span><p id="regen-study-help">표준 조건의 60·65·70°C는 저장된 연간 해석 결과를 사용합니다. 그 외 온도는 보간하지 않고 연간 해석을 새로 수행합니다. 입력 온도는 연중 고정합니다.</p><div className="study-temperature-buttons">{[60,65,70].map(t=><button type="button" key={t} aria-pressed={design.regenTemp===t} onClick={()=>update("regenTemp",t)}>{t}°C</button>)}</div></>}
       </section>
       <div className="ld-design-mode">
         <button type="button" className={design.ldDesignMode==="auto"?"selected":""} onClick={()=>selectMode("auto")}><b>OPERATING CONTROL</b><strong>운전조건 자동 조정</strong><small>제습은 Park 실험식, 재생은 Dong 교차류 수치해석을 사용합니다.</small></button>

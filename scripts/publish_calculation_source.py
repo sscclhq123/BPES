@@ -19,6 +19,7 @@ SUPPORT = (
     "backend/dong_native.py", "backend/dong_grid_kernel.c",
     "backend/default_load_cache.py", "backend/ld_performance.py",
     "backend/published_artifacts.py", "backend/solar_result_cache.py",
+    "backend/custom_annual.py", "backend/fast_annual.py", "backend/weather_file.py",
     "backend/dong_study_api.py", "backend/http_response.py",
     "backend/hybrid_loop.py", "backend/chung_transfer.py", "backend/chung_dong_research.py",
     "backend/regeneration_hybrid.py", "backend/dong_transport.py",

@@ -35,7 +35,7 @@ class handler(BaseHTTPRequestHandler):
             from backend.published_artifacts import manifest
             prepared = manifest()
             body=json.dumps(dict(ok=True,runtime='vercel-python',model='dong-numerical',
-                                 revision='R003',webRevision='R020',automaticSizing=True,automaticTemperatureSelection=True,solarSizing='dong30-load-to-ideal-monthly-tes',dongStudyProfile='R012-dong30-fixed-flow-estimated-ntu-v1',
+                                 revision='R003',webRevision='R020',automaticSizing=True,automaticTemperatureSelection=True,customAnnual=True,solarSizing='dong30-load-to-ideal-monthly-tes',dongStudyProfile='R012-dong30-fixed-flow-estimated-ntu-v1',
                                  absorberPressure=prepared.get('pressure'),checkedCases=prepared.get('checked'),infeasibleCases=prepared.get('infeasible'),
                                  preparedAnnualCases=len(prepared.get('loads',{})),preparedSolarResponses=len(prepared.get('responses',{})),
                                  nativeKernel=kernel() is not None,kernelIdentity=identity())).encode()
@@ -55,6 +55,9 @@ class handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/weather-upload":
                 response = upload_weather(self.headers, raw_body)
+            elif path == "/api/custom-annual":
+                from backend.custom_annual import solve
+                response = solve(json.loads(raw_body or b"{}"))
             elif path == "/api/temperature-design":
                 response = select_temperature(json.loads(raw_body or b"{}"))
             elif path in {"/api/weather-preview", "/api/simulate", "/api/substep-trace", "/api/auto-design", "/api/dong-study"}:
