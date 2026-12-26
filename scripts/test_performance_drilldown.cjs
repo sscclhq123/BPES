@@ -7,8 +7,8 @@ async page => {
     window.dispatchEvent(new MessageEvent('message',{origin:'https://saldop.vercel.app',data:{type:'saldop:calculation-complete',summary:{primaryKey:'seoul_epw',regions:[region('seoul_epw','서울',2491),region('manila_tmy','마닐라',4982)],failedCount:0}}}));
   });
   await page.locator('.ld-performance').waitFor();
-  if(!(await page.locator('.result-heading').textContent()).includes('DESIGN OUTPUT · 건축면적 4,982 m² · 서울'))throw Error('Heading order');
-  if(!(await page.locator('.geo-ranking').textContent()).includes('건축면적 대비 50.0%'))throw Error('Map ratio');
+  if(!(await page.locator('.result-heading').textContent()).includes('DESIGN OUTPUT · 연면적 4,982 m² · 서울'))throw Error('Heading order');
+  if(!(await page.locator('.geo-ranking').textContent()).includes('연면적 대비 50.0%'))throw Error('Map ratio');
   const checks=[];
   for(const width of [1440,390]){
     await page.setViewportSize({width,height:900});

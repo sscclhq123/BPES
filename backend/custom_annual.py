@@ -162,7 +162,7 @@ def solve(payload):
     limit = LIMIT_S if os.environ.get('VERCEL') else None
     if payload.get('studyProfile') != catalog.PROFILE:
         raise ValueError('화면을 새로 고친 뒤 다시 계산하세요.')
-    finite(payload, 'buildingArea', 0, 1e8, '건축면적(m²)')
+    finite(payload, 'buildingArea', 0, 1e8, '연면적(m²)')
     fast_annual.install()
     annual_kernel.install()
     record = stored_record(payload)
